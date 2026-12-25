@@ -1,5 +1,14 @@
 #!/bin/sh
-# Wrapper for building Blood pkg/ui on Linux with wgpu-native v29 + Clang 23.
+# Wrapper for building Blood pkg/ui on Linux (x86_64 and aarch64 / Omarchy Apple Silicon)
+# with wgpu-native v29 + Clang. Resolves WGPU_PREFIX -> ~/.local/wgpu-native -> /usr/local.
+if [ -n "$WGPU_PREFIX" ]; then
+    prefix="$WGPU_PREFIX"
+elif [ -f "$HOME/.local/wgpu-native/include/webgpu/webgpu.h" ]; then
+    prefix="$HOME/.local/wgpu-native"
+else
+    prefix="/usr/local"
+fi
+
 is_compile=0
 has_c=0
 for arg in "$@"; do
@@ -11,9 +20,7 @@ done
 if [ "$has_c" = "1" ]; then
     # Filter out -fno-gnu-inline-asm if passed by Blood's default C sandbox flags
     # (pkg/ui/linux/ui_linux.h emits ELF .deplibs via __asm__).
-    set -- -DUI_LINUX_HAS_WGPU=1 -I/usr/local/include "$@"
-    args=""
-    # Use a positional rebuild to strip -fno-gnu-inline-asm cleanly in POSIX sh
+    set -- -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" "$@"
     n=$#
     i=0
     while [ "$i" -lt "$n" ]; do
@@ -28,5 +35,5 @@ if [ "$has_c" = "1" ]; then
 elif [ "$is_compile" = "1" ]; then
     exec clang "$@"
 else
-    exec clang -L/usr/local/lib -Wl,-rpath,/usr/local/lib "$@"
+    exec clang -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"
 fi

@@ -303,7 +303,7 @@ priv fn send_and_read_lines(
             let p_copy = port_path.clone()
             backend = .PosixSerial { port_path: move port_path }
             let sh_cmd = std.sys.Command {
-                program: "sh",
+                program: "bash",
                 args: std.Vec.new<str>(),
                 cwd: "",
                 env: .None,

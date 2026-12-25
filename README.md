@@ -117,26 +117,63 @@ Bloodstone/
 
 ## Quick Start
 
+> [!NOTE]
+> **Hardware Commissioning Status:** All physics, crystallography, real 5-frame Pilatus 100K `Si(100)` HDF5 calibration, digital twin automation, and Pilatus/Zaber protocol mocks are verified (`35/35` passing tests). Live on-beamline commissioning against the physical Pilatus 100K `camserver` and 5-axis Zaber USB chain is pending first lab verification.
+
 ### Prerequisites
 
-- **Blood toolchain (`v0.0.21`):** `blood` CLI on `PATH` with `pkg/ui`, `pkg/ui/app`, and `pkg/ui/desktop` available.
-- **Linux GPU backend:** `wgpu-native` v29 installed under `/usr/local/{include,lib}` (`webgpu/webgpu.h`, `webgpu/wgpu.h`, `libwgpu_native.so`) plus Clang (`scripts/wgpu-cc` passes the required include/link flags automatically).
-- **macOS GPU backend:** Native Metal + CoreText backend builds directly with `blood build bloodstone_ui.main -o build/bloodstone` (no wrapper needed).
-- **Optional (`h5dump`):** Required only when importing legacy `.h5` v1 scan directories (`hdf5` / `hdf5-tools`).
+- **Blood toolchain (`v0.0.21`):** `blood` CLI on `PATH` with `pkg/ui`, `pkg/ui/app`, and `pkg/ui/desktop` available (`anomalyco/blood`).
+- **Omarchy Linux (`x86_64` & Apple Silicon `aarch64` / Asahi):** Clang 19+, a Vulkan driver (NVIDIA/AMD/Intel or Apple Silicon Honeykrisp Vulkan), `wgpu-native` v29 (installed in `~/.local/wgpu-native` or `/usr/local`; `scripts/wgpu-cc` auto-detects both), plus Wayland, XCB, `libxkbcommon`, FreeType, HarfBuzz, and Fontconfig dev libraries. Optional for lab hardware: `hdf5` (for `h5dump` legacy `.h5` import), `nfs-utils` (for mounting the Pilatus NFS export), and membership in the `uucp` group for Zaber `/dev/ttyUSB*` access.
+- **macOS:** Xcode Command Line Tools 16.3+ (native Metal + CoreText backend builds directly with `blood build bloodstone_ui.main -o build/bloodstone`, no wrapper needed).
 
 ### Build, Test & Run
 
 ```bash
-# 1. Load & type-check all 7 packages
-blood load . && blood check
+# 1. Resolve dependencies, load & type-check all 7 packages
+blood pkg lock && blood load . && blood check
 
-# 2. Run the full 35-test suite (Linux; omit BLOOD_CC on macOS)
+# 2. Run the full 35-test suite (Omarchy / Linux; omit BLOOD_CC on macOS)
 BLOOD_CC="$PWD/scripts/wgpu-cc" blood test
 
 # 3. Build and launch the native GPU desktop studio
 mkdir -p build
 BLOOD_CC="$PWD/scripts/wgpu-cc" blood build bloodstone_ui.main -o build/bloodstone
 ./build/bloodstone
+```
+
+### Agent Install Instructions (Omarchy `x86_64` & Apple Silicon `aarch64` / Linux / macOS)
+
+Paste the block below into any coding agent (Antigravity, Claude Code, Codex, Droid, etc.) to install, verify, and build **Bloodstone** automatically on a fresh Omarchy desktop, Omarchy Apple Silicon MacBook, or macOS machine:
+
+```text
+Install and verify Bloodstone from https://github.com/NerdyViking/Bloodstone:
+
+1. Clone the repository and enter it:
+   git clone https://github.com/NerdyViking/Bloodstone.git && cd Bloodstone
+
+2. Verify the Blood toolchain (`blood --version`, v0.0.21+) is on PATH. If missing, install `anomalyco/blood` first.
+
+3. On Omarchy / Arch Linux (both `x86_64` and Apple Silicon `aarch64`):
+   - Ensure native build + UI packages are installed:
+     `sudo pacman -S --needed clang wayland libxcb libxkbcommon freetype2 harfbuzz fontconfig vulkan-icd-loader hdf5`
+     (Add `nfs-utils` if connecting to the lab Pilatus NFS share, and `sudo usermod -aG uucp "$USER"` if plugging in the Zaber USB serial chain.)
+   - Check if `wgpu-native` v29 headers/lib exist in `~/.local/wgpu-native` or `/usr/local` (`include/webgpu/webgpu.h` and `lib/libwgpu_native.so`).
+   - If missing, detect architecture with `uname -m` (`x86_64` -> `wgpu-linux-x86_64-release.zip`, `aarch64` -> `wgpu-linux-aarch64-release.zip`), download the matching `v29.*` release from `https://github.com/gfx-rs/wgpu-native/releases`, and unpack `include/` and `lib/` into `~/.local/wgpu-native` (no sudo required; `scripts/wgpu-cc` auto-detects `~/.local/wgpu-native`, `$WGPU_PREFIX`, and `/usr/local`).
+   - Run verification and build:
+     `blood pkg lock && blood load . && blood check`
+     `BLOOD_CC="$PWD/scripts/wgpu-cc" blood test`
+     `mkdir -p build && BLOOD_CC="$PWD/scripts/wgpu-cc" blood build bloodstone_ui.main -o build/bloodstone`
+   - Smoke-test GPU rendering offscreen:
+     `./build/bloodstone --demo-view sweep --headless-render build/smoke.png --frames 4`
+
+4. On macOS (Apple Silicon / Intel):
+   - Ensure Xcode Command Line Tools 16.3+ are installed.
+   - Run:
+     `blood pkg lock && blood load . && blood check && blood test`
+     `mkdir -p build && blood build bloodstone_ui.main -o build/bloodstone`
+     `./build/bloodstone --demo-view sweep --headless-render build/smoke.png --frames 4`
+
+5. Report the test count (`35/35` expected), GPU submit timing from the smoke render, and binary path `build/bloodstone`.
 ```
 
 ### Headless Demo Views & Optional Lab Data
