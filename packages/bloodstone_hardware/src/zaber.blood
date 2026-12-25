@@ -1,0 +1,634 @@
+namespace bloodstone_hardware
+
+@derive(Eq)
+pub struct ZaberReply {
+    pub address: u8
+    pub axis_num: u8
+    pub ok: bool
+    pub busy: bool
+    pub warning: str
+    pub data: str
+}
+
+priv fn zaber_slice(s: str, start: u64, end: u64) -> str {
+    let n = if end > start { end - start } else { 0u64 }
+    let out = std.Vec.with_capacity<u8>(n)
+    for i in start..end { out.push(s.byte(i)) }
+    match try std.text.from_utf8(out) { .Ok(t) => t, .Err(_) => "" }
+}
+
+priv fn zaber_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if hay.len() < needle.len() { return false }
+    let lim = hay.len() - needle.len()
+    for i in 0..=lim {
+        let ok = for j in 0..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) { break false }
+        } else {
+            true
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn zaber_starts_with(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn split_ws_upto(s: str, max_parts: u64) -> std.Vec<str> {
+    let out = std.Vec.new<str>()
+    let len = s.len()
+    let i = 0u64
+    while i < len && out.len() + 1u64 < max_parts {
+        while i < len && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i = i + 1u64 }
+        if i >= len { break }
+        let start = i
+        while i < len && s.byte(i) != 32u8 && s.byte(i) != 9u8 { i = i + 1u64 }
+        out.push(zaber_slice(s, start, i))
+    }
+    while i < len && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i = i + 1u64 }
+    if i < len {
+        out.push(std.text.trim(zaber_slice(s, i, len)))
+    }
+    out
+}
+
+pub fn parse_zaber_reply(line: str) -> Option<ZaberReply> {
+    let trimmed = std.text.trim(line)
+    if trimmed.len() == 0u64 || trimmed.byte(0u64) != 64u8 {
+        // '@'
+        return .None
+    }
+    let rest = zaber_slice(trimmed, 1u64, trimmed.len())
+    // Strip optional checksum ':XX'
+    let colon = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) == 58u8 {
+            colon = i
+            break
+        }
+    }
+    let body = std.text.trim(zaber_slice(rest, 0u64, colon))
+    let parts = split_ws_upto(body, 6u64)
+    if parts.len() < 5u64 {
+        return .None
+    }
+    let pv = parts.view_of()
+    let addr_opt: Option<u64> = try std.text.parse_u64(pv[0u64])
+    let axis_opt: Option<u64> = try std.text.parse_u64(pv[1u64])
+    let address = match addr_opt {
+        .Some(v) => if v <= 255u64 { v.to_u8() } else { return .None }
+        .None => return .None
+    }
+    let axis_num = match axis_opt {
+        .Some(v) => if v <= 255u64 { v.to_u8() } else { return .None }
+        .None => return .None
+    }
+    let data = if pv.len() >= 6u64 { pv[5u64].clone() } else { "" }
+    .Some(ZaberReply {
+        address: address,
+        axis_num: axis_num,
+        ok: pv[2u64] == "OK",
+        busy: pv[3u64] == "BUSY",
+        warning: pv[4u64].clone(),
+        data: data,
+    })
+}
+
+pub struct ZaberAxisInfo {
+    pub axis: Axis
+    pub serial: u32
+    pub address: u8
+    pub device_id: u32
+    pub model_name: str
+    pub resolution: u32
+    pub steps_per_unit: f64
+    pub scale_is_estimated: bool
+    pub home_enabled: bool
+    pub max_speed: f64
+}
+
+pub fn lookup_zaber_device(device_id: u32, resolution: u32) -> Option<(str, f64)> {
+    let res = if resolution > 1u32 { resolution } else { 1u32 }
+    let res_scale = res.to_f64() / 64.0
+    if (device_id >= 50001u32 && device_id <= 50005u32) || (device_id >= 50081u32 && device_id <= 50085u32) {
+        .Some(("X-LSM (A)", (1.0 / 0.000047625) * res_scale))
+    } else if (device_id >= 50011u32 && device_id <= 50015u32) || (device_id >= 50091u32 && device_id <= 50095u32) {
+        .Some(("X-LSM (B)", (1.0 / 0.0001905) * res_scale))
+    } else if device_id >= 50031u32 && device_id <= 50035u32 {
+        .Some(("X-LHM", (1.0 / 0.0001240234375) * res_scale))
+    } else if device_id >= 50111u32 && device_id <= 50114u32 {
+        .Some(("X-LSQ (A)", (1.0 / 0.00009921875) * res_scale))
+    } else if device_id == 50105u32 || device_id == 50106u32 || device_id == 50205u32 || device_id == 50206u32 {
+        .Some(("X-RSW60", (1.0 / 0.000234375) * res_scale))
+    } else if device_id == 50125u32 || device_id == 50126u32 {
+        .Some(("X-RST120", (1.0 / 0.00015625) * res_scale))
+    } else if device_id == 50141u32 || device_id == 50142u32 || device_id == 50241u32 || device_id == 50242u32 {
+        .Some(("X-GSM40", 4500.0 * res_scale))
+    } else if device_id == 50145u32 || device_id == 50146u32 {
+        .Some(("X-GDM40", 10000.0 * res_scale))
+    } else {
+        .None
+    }
+}
+
+priv fn port_rank(name: str) -> u8 {
+    if zaber_contains(name, "cu.usbserial") || zaber_contains(name, "ttyUSB") { 0u8 }
+    else if zaber_contains(name, "cu.usbmodem") || zaber_contains(name, "ttyACM") { 1u8 }
+    else if zaber_contains(name, "usb") { 2u8 }
+    else { 3u8 }
+}
+
+pub fn list_serial_ports() -> std.Vec<str> needs { std.sys.Fs } {
+    let out = std.Vec.new<str>()
+    match try std.sys.Fs.list("/dev") {
+        .Ok(entries) => {
+            for e in entries {
+                let n = e.name
+                if zaber_starts_with(n, "cu.usb") || zaber_starts_with(n, "ttyUSB") || zaber_starts_with(n, "ttyACM") {
+                    out.push("/dev/$n")
+                }
+            }
+        }
+        .Err(_) => ()
+    }
+    out.sort_by(|a: str, b: str| -> std.Ordering {
+        let ra = port_rank(a)
+        let rb = port_rank(b)
+        if ra < rb { .Less } else if ra > rb { .Greater } else { .Equal }
+    })
+    out
+}
+
+// Simulated 5-axis PPPL Zaber daisy-chain device state for pure Blood testing without hardware.
+@derive(Copy)
+pub struct MockZaberDevice {
+    pub addr: u8
+    pub serial: u32
+    pub device_id: u32
+    pub resolution: u32
+    pub pos_steps: i64
+}
+
+pub struct MockZaberBus {
+    pub devices: std.Vec<MockZaberDevice>
+    pub stopped: bool
+}
+
+pub fn MockZaberBus.pppl_5axis() -> MockZaberBus {
+    let devs = std.Vec.with_capacity<MockZaberDevice>(5u64)
+    devs.push(MockZaberDevice { addr: 1u8, serial: 150844u32, device_id: 50081u32, resolution: 64u32, pos_steps: 0i64 })
+    devs.push(MockZaberDevice { addr: 2u8, serial: 150968u32, device_id: 50081u32, resolution: 64u32, pos_steps: 0i64 })
+    devs.push(MockZaberDevice { addr: 3u8, serial: 151049u32, device_id: 50105u32, resolution: 64u32, pos_steps: 0i64 })
+    devs.push(MockZaberDevice { addr: 4u8, serial: 148439u32, device_id: 50141u32, resolution: 64u32, pos_steps: 0i64 })
+    devs.push(MockZaberDevice { addr: 5u8, serial: 150967u32, device_id: 50141u32, resolution: 64u32, pos_steps: 0i64 })
+    MockZaberBus { devices: devs, stopped: false }
+}
+
+priv fn mock_bus_exchange(mut bus: MockZaberBus, cmd_line: str) -> std.Vec<str> {
+    let out = std.Vec.new<str>()
+    let trimmed = std.text.trim(cmd_line)
+    if trimmed.len() == 0u64 || trimmed.byte(0u64) != 47u8 {
+        return out
+    }
+    let rest = zaber_slice(trimmed, 1u64, trimmed.len())
+    let parts = split_ws_upto(rest, 6u64)
+    if parts.len() == 0u64 {
+        return out
+    }
+    let pv = parts.view_of()
+    let addr_opt: Option<u64> = try std.text.parse_u64(pv[0u64])
+    let addr = match addr_opt { .Some(v) => v.to_u8(), .None => 0u8 }
+
+    if addr == 0u8 {
+        if zaber_contains(rest, "get system.serial") {
+            for i in 0..bus.devices.len() {
+                let d = bus.devices[i]
+                let a = d.addr
+                let s = d.serial
+                out.push("@0$a 0 OK IDLE -- $s")
+            }
+        } else if zaber_contains(rest, "stop") {
+            bus.stopped = true
+            for i in 0..bus.devices.len() {
+                let a = bus.devices[i].addr
+                out.push("@0$a 0 OK IDLE -- 0")
+            }
+        } else {
+            out.push("@01 0 OK IDLE -- 0")
+        }
+        return out
+    }
+
+    for i in 0..bus.devices.len() {
+        if bus.devices[i].addr == addr {
+            let d = bus.devices[i]
+            if zaber_contains(rest, "get deviceid") {
+                let id = d.device_id
+                out.push("@0$addr 0 OK IDLE -- $id")
+            } else if zaber_contains(rest, "get resolution") {
+                let r = d.resolution
+                out.push("@0$addr 1 OK IDLE -- $r")
+            } else if zaber_contains(rest, "get pos") {
+                let p = d.pos_steps
+                out.push("@0$addr 1 OK IDLE -- $p")
+            } else if zaber_contains(rest, "move abs ") {
+                if pv.len() >= 5u64 {
+                    let v_opt: Option<i64> = try std.text.parse_i64(pv[4u64])
+                    match v_opt {
+                        .Some(v) => bus.devices[i] = MockZaberDevice { pos_steps: v, ..d }
+                        .None => ()
+                    }
+                }
+                out.push("@0$addr 1 OK IDLE -- 0")
+            } else if zaber_contains(rest, "move rel ") {
+                if pv.len() >= 5u64 {
+                    let v_opt: Option<i64> = try std.text.parse_i64(pv[4u64])
+                    match v_opt {
+                        .Some(v) => bus.devices[i] = MockZaberDevice { pos_steps: d.pos_steps + v, ..d }
+                        .None => ()
+                    }
+                }
+                out.push("@0$addr 1 OK IDLE -- 0")
+            } else if zaber_contains(rest, "home") {
+                bus.devices[i] = MockZaberDevice { pos_steps: 0i64, ..d }
+                out.push("@0$addr 1 OK IDLE -- 0")
+            } else if zaber_contains(rest, "set pos ") {
+                if pv.len() >= 5u64 {
+                    let v_opt: Option<i64> = try std.text.parse_i64(pv[4u64])
+                    match v_opt {
+                        .Some(v) => bus.devices[i] = MockZaberDevice { pos_steps: v, ..d }
+                        .None => ()
+                    }
+                }
+                out.push("@0$addr 1 OK IDLE -- 0")
+            } else {
+                out.push("@0$addr 1 OK IDLE -- 0")
+            }
+            return out
+        }
+    }
+    out
+}
+
+pub enum ZaberLinkBackend {
+    Mock(MockZaberBus)
+    PosixSerial { port_path: str }
+}
+
+pub struct ZaberAsciiChain {
+    pub backend: ZaberLinkBackend
+    pub port_name: str
+    pub axes: std.Vec<ZaberAxisInfo>
+    pub soft_limits: std.Vec<Option<AxisLimits>>
+    pub center_pose: StagePose
+}
+
+priv fn send_and_read_lines(
+    mut backend: ZaberLinkBackend,
+    cmd: str,
+) -> Result<std.Vec<str>, HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    match move backend {
+        .Mock(bus) => {
+            let lines = mock_bus_exchange(mut bus, cmd)
+            backend = .Mock(move bus)
+            .Ok(lines)
+        }
+        .PosixSerial { port_path } => {
+            let p_copy = port_path.clone()
+            backend = .PosixSerial { port_path: move port_path }
+            let sh_cmd = std.sys.Command {
+                program: "sh",
+                args: std.Vec.new<str>(),
+                cwd: "",
+                env: .None,
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 2000000000u64,
+                raw_win_args: .None,
+            }
+            std.sys.arg(mut sh_cmd, "-c")
+            let script = "stty -f \"$$1\" 115200 cs8 -cstopb -parenb raw -echo 2>/dev/null || stty -F \"$$1\" 115200 cs8 -cstopb -parenb raw -echo 2>/dev/null; exec 3<>\"$$1\"; printf '%s\\n' \"$$2\" >&3; while IFS= read -r -t 0.3 line <&3; do printf '%s\\n' \"$$line\"; done"
+            std.sys.arg(mut sh_cmd, script)
+            std.sys.arg(mut sh_cmd, "zaber_tx")
+            std.sys.arg(mut sh_cmd, p_copy.clone())
+            std.sys.arg(mut sh_cmd, cmd)
+            let out_opt: Option<std.sys.Output> = try std.sys.Process.run(sh_cmd)
+            match out_opt {
+                .Some(out) => .Ok(split_lines(out.stdout))
+                .None => .Err(.Io("Zaber serial I/O failed on $p_copy"))
+            }
+        }
+    }
+}
+
+priv fn exchange_one(
+    mut backend: ZaberLinkBackend,
+    addr: u8,
+    cmd: str,
+) -> Result<ZaberReply, HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    let lines = match send_and_read_lines(mut backend, cmd) {
+        .Ok(ls) => ls
+        .Err(e) => return .Err(e)
+    }
+    let lv = lines.view_of()
+    for i in 0..lv.len() {
+        match parse_zaber_reply(lv[i]) {
+            .Some(rep) => {
+                if addr == 0u8 || rep.address == addr {
+                    return .Ok(rep)
+                }
+            }
+            .None => ()
+        }
+    }
+    .Err(.Io("timed out waiting for Zaber reply to `$cmd`"))
+}
+
+priv fn broadcast_replies(
+    mut backend: ZaberLinkBackend,
+    cmd: str,
+) -> Result<std.Vec<ZaberReply>, HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    let lines = match send_and_read_lines(mut backend, cmd) {
+        .Ok(ls) => ls
+        .Err(e) => return .Err(e)
+    }
+    let out = std.Vec.new<ZaberReply>()
+    let lv = lines.view_of()
+    for i in 0..lv.len() {
+        match parse_zaber_reply(lv[i]) {
+            .Some(rep) => out.push(rep)
+            .None => ()
+        }
+    }
+    .Ok(out)
+}
+
+pub fn ZaberAsciiChain.connect_with(
+    move backend: ZaberLinkBackend,
+    port_name: str,
+    config: RigConfig,
+) -> Result<ZaberAsciiChain, HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    let link = move backend
+    let _ = broadcast_replies(mut link, "/0 set comm.alert 0")
+    let serial_replies = match broadcast_replies(mut link, "/0 get system.serial") {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if serial_replies.len() == 0u64 {
+        return .Err(.Io("no Zaber devices responded on $port_name"))
+    }
+
+    let found_serials = std.Vec.new<u32>()
+    let found_addrs = std.Vec.new<u8>()
+    for rep in serial_replies {
+        if rep.ok {
+            let s_opt: Option<u64> = try std.text.parse_u64(rep.data)
+            match s_opt {
+                .Some(sv) => {
+                    found_serials.push(sv.to_u32())
+                    found_addrs.push(rep.address)
+                }
+                .None => ()
+            }
+        }
+    }
+
+    let discovered = std.Vec.with_capacity<ZaberAxisInfo>(5u64)
+    for idx in 0..5 {
+        let axis = Axis.from_index(idx)
+        let serial = config.zaber_serials[idx]
+        let addr_opt: Option<u8> = .None
+        for k in 0..found_serials.len() {
+            if found_serials[k] == serial {
+                addr_opt = .Some(found_addrs[k])
+                break
+            }
+        }
+        let addr = match addr_opt {
+            .Some(a) => a
+            .None => return .Err(.Io("Zaber axis ${axis.label()} (serial #$serial) not found on $port_name"))
+        }
+
+        let device_id = match exchange_one(mut link, addr, "/$addr 0 get deviceid") {
+            .Ok(r) => {
+                let p: Option<u64> = try std.text.parse_u64(r.data)
+                match p { .Some(v) => v.to_u32(), .None => 0u32 }
+            }
+            .Err(_) => 0u32
+        }
+        let resolution = match exchange_one(mut link, addr, "/$addr 1 get resolution") {
+            .Ok(r) => {
+                let p: Option<u64> = try std.text.parse_u64(r.data)
+                match p { .Some(v) => v.to_u32(), .None => 64u32 }
+            }
+            .Err(_) => 64u32
+        }
+
+        let model_name = ""
+        let steps_per_unit = 1.0
+        let scale_is_estimated = false
+        let manual_spu = config.zaber_steps_per_unit[idx]
+        match manual_spu {
+            .Some(m) => {
+                if std.f64.is_finite(m) && m > 0.0 {
+                    model_name = "ID $device_id (custom)"
+                    steps_per_unit = m
+                    scale_is_estimated = false
+                } else {
+                    match lookup_zaber_device(device_id, resolution) {
+                        .Some(found) => { model_name = found.0; steps_per_unit = found.1 }
+                        .None => {
+                            let fb = if axis.is_linear() { (1.0 / 0.000047625) * (resolution.to_f64() / 64.0) }
+                                     else { (1.0 / 0.000234375) * (resolution.to_f64() / 64.0) }
+                            model_name = "ID $device_id (est)"
+                            steps_per_unit = fb
+                            scale_is_estimated = true
+                        }
+                    }
+                }
+            }
+            .None => {
+                match lookup_zaber_device(device_id, resolution) {
+                    .Some(found) => { model_name = found.0; steps_per_unit = found.1 }
+                    .None => {
+                        let fb = if axis.is_linear() { (1.0 / 0.000047625) * (resolution.to_f64() / 64.0) }
+                                 else { (1.0 / 0.000234375) * (resolution.to_f64() / 64.0) }
+                        model_name = "ID $device_id (est)"
+                        steps_per_unit = fb
+                        scale_is_estimated = true
+                    }
+                }
+            }
+        }
+
+        let max_speed = bloodstone_core.clamp_f64(config.zaber_max_speed[idx], 0.1, 25.0)
+        let native_speed = bloodstone_core.max_f64(std.f64.round(max_speed * steps_per_unit * 1.6384), 1.0).to_i64()
+        let _ = exchange_one(mut link, addr, "/$addr 1 set maxspeed $native_speed")
+
+        discovered.push(ZaberAxisInfo {
+            axis: axis,
+            serial: serial,
+            address: addr,
+            device_id: device_id,
+            model_name: model_name,
+            resolution: resolution,
+            steps_per_unit: steps_per_unit,
+            scale_is_estimated: scale_is_estimated,
+            home_enabled: config.zaber_home_enabled[idx],
+            max_speed: max_speed,
+        })
+    }
+
+    .Ok(ZaberAsciiChain {
+        backend: link,
+        port_name: port_name.clone(),
+        axes: discovered,
+        soft_limits: config.soft_limits.clone(),
+        center_pose: config.center_pose,
+    })
+}
+
+pub fn ZaberAsciiChain.connect_serial(config: RigConfig) -> Result<ZaberAsciiChain, HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    ZaberAsciiChain.connect_with(
+        .PosixSerial { port_path: config.zaber_port.clone() },
+        config.zaber_port.clone(),
+        config,
+    )
+}
+
+pub fn ZaberAsciiChain.home_enabled(chain: ZaberAsciiChain, axis: Axis) -> bool {
+    chain.axes.view_of()[axis.index()].home_enabled
+}
+
+pub fn ZaberAsciiChain.soft_limits_for(chain: ZaberAsciiChain, axis: Axis) -> Option<AxisLimits> {
+    chain.soft_limits[axis.index()]
+}
+
+pub fn ZaberAsciiChain.pose(mut chain: ZaberAsciiChain) -> Result<StagePose, HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    let p = StagePose.default()
+    for idx in 0..5 {
+        let info = chain.axes.view_of()[idx]
+        let addr = info.address
+        let rep = match exchange_one(mut chain.backend, addr, "/$addr 1 get pos") {
+            .Ok(r) => r
+            .Err(e) => return .Err(e)
+        }
+        let steps_opt: Option<i64> = try std.text.parse_i64(rep.data)
+        let steps = match steps_opt {
+            .Some(v) => v
+            .None => return .Err(.Io("invalid Zaber position reply: ${rep.data}"))
+        }
+        p = p.with_axis(Axis.from_index(idx), steps.to_f64() / info.steps_per_unit)
+    }
+    .Ok(p)
+}
+
+pub fn ZaberAsciiChain.move_absolute(
+    mut chain: ZaberAsciiChain,
+    axis: Axis,
+    target: f64,
+) -> Result<(), HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    let idx = axis.index()
+    match chain.soft_limits[idx] {
+        .Some(limits) => {
+            if !limits.contains(target) {
+                return .Err(.SoftLimitExceeded { axis: axis, target: target, limits: limits })
+            }
+        }
+        .None => ()
+    }
+    let addr = chain.axes.view_of()[idx].address
+    let spu = chain.axes.view_of()[idx].steps_per_unit
+    let steps = std.f64.round(target * spu).to_i64()
+    let rep = match exchange_one(mut chain.backend, addr, "/$addr 1 move abs $steps") {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if !rep.ok {
+        return .Err(.Io("Zaber axis ${axis.label()} rejected move abs: ${rep.data}"))
+    }
+    .Ok(())
+}
+
+pub fn ZaberAsciiChain.move_relative(
+    mut chain: ZaberAsciiChain,
+    axis: Axis,
+    delta: f64,
+) -> Result<(), HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    let cur_pose = match chain.pose() {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let target = cur_pose.get(axis) + delta
+    let idx = axis.index()
+    match chain.soft_limits[idx] {
+        .Some(limits) => {
+            if !limits.contains(target) {
+                return .Err(.SoftLimitExceeded { axis: axis, target: target, limits: limits })
+            }
+        }
+        .None => ()
+    }
+    let addr = chain.axes.view_of()[idx].address
+    let spu = chain.axes.view_of()[idx].steps_per_unit
+    let steps = std.f64.round(delta * spu).to_i64()
+    let rep = match exchange_one(mut chain.backend, addr, "/$addr 1 move rel $steps") {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if !rep.ok {
+        return .Err(.Io("Zaber axis ${axis.label()} rejected move rel: ${rep.data}"))
+    }
+    .Ok(())
+}
+
+pub fn ZaberAsciiChain.home_axis(
+    mut chain: ZaberAsciiChain,
+    axis: Axis,
+) -> Result<(), HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    let idx = axis.index()
+    let enabled = chain.axes.view_of()[idx].home_enabled
+    let serial = chain.axes.view_of()[idx].serial
+    let addr = chain.axes.view_of()[idx].address
+    if !enabled {
+        return .Err(.Io("Auto-homing is disabled for axis ${axis.label()} (#$serial — broken limit switch guard). Jog manually and use Zero ${axis.label()} Here instead."))
+    }
+    let rep = match exchange_one(mut chain.backend, addr, "/$addr 1 home") {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if !rep.ok {
+        return .Err(.Io("Zaber axis ${axis.label()} rejected home: ${rep.data}"))
+    }
+    .Ok(())
+}
+
+pub fn ZaberAsciiChain.set_position_zero(
+    mut chain: ZaberAsciiChain,
+    axis: Axis,
+) -> Result<(), HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    let idx = axis.index()
+    let addr = chain.axes.view_of()[idx].address
+    let rep = match exchange_one(mut chain.backend, addr, "/$addr 1 set pos 0") {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if !rep.ok {
+        return .Err(.Io("Zaber axis ${axis.label()} rejected set pos 0: ${rep.data}"))
+    }
+    .Ok(())
+}
+
+pub fn ZaberAsciiChain.stop_all(mut chain: ZaberAsciiChain) -> Result<(), HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    let _ = match broadcast_replies(mut chain.backend, "/0 stop") {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    .Ok(())
+}

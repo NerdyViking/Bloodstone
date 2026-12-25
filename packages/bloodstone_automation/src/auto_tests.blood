@@ -1,0 +1,124 @@
+namespace bloodstone_automation
+
+test "fiducial calibration recovers plate skew and offset" {
+    let rig = bloodstone_hardware.VirtualBeamline.demo_rig(0.0)
+    let plate = SamplePlate.demo_plate()
+    let p0 = rig.plate.slot_true_stage_xy(0u64, 0u64)
+    let p1 = rig.plate.slot_true_stage_xy(0u64, 3u64)
+    let p2 = rig.plate.slot_true_stage_xy(2u64, 0u64)
+    let fids = [
+        FiducialPoint { coord: SlotCoord { row: 0u64, col: 0u64 }, measured_x_mm: p0.0, measured_y_mm: p0.1 },
+        FiducialPoint { coord: SlotCoord { row: 0u64, col: 3u64 }, measured_x_mm: p1.0, measured_y_mm: p1.1 },
+        FiducialPoint { coord: SlotCoord { row: 2u64, col: 0u64 }, measured_x_mm: p2.0, measured_y_mm: p2.1 },
+    ]
+    let cal = match FiducialCalibration.fit(plate.pitch_x_mm, plate.pitch_y_mm, fids) {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    assert cal.rms_error_mm < 1.0e-6
+    assert std.f64.abs(cal.skew_rad - rig.plate.skew_rad) < 1.0e-6
+    plate.calibration = cal
+
+    for row in 0..plate.rows {
+        for col in 0..plate.cols {
+            let got = plate.stage_xy_for(SlotCoord { row: row, col: col })
+            let want = rig.plate.slot_true_stage_xy(row, col)
+            assert bloodstone_core.hypot_f64(got.0 - want.0, got.1 - want.1) < 1.0e-6
+        }
+    }
+}
+
+test "sweep plan point generation and hkl parser" {
+    let plan = SweepPlan.tip_rocking_default()
+    match plan.points_deg() {
+        .Ok(pts) => {
+            assert pts.len() == 9u64
+            assert std.f64.abs(pts[0u64] - (-2.0)) < 1.0e-9
+            assert std.f64.abs(pts[8u64] - 2.0) < 1.0e-9
+        }
+        .Err(_) => assert false
+    }
+    plan.range = .StartEnd { start_deg: 0.0, end_deg: 10.0, step_deg: 2.5 }
+    match plan.points_deg() {
+        .Ok(pts) => assert pts.len() == 5u64
+        .Err(_) => assert false
+    }
+    plan.range = .StartEnd { start_deg: 0.0, end_deg: 10.0, step_deg: 3.0 }
+    match plan.points_deg() {
+        .Err(_) => ()
+        .Ok(_) => assert false
+    }
+
+    match parse_hkl_str("(1, -2, 1)") {
+        .Ok(h) => assert h == bloodstone_core.Hkl.new(1i32, -2i32, 1i32)
+        .Err(_) => assert false
+    }
+    match parse_hkl_str("0 0 0") {
+        .Err(_) => ()
+        .Ok(_) => assert false
+    }
+}
+
+test "end-to-end virtual batch sweep and MemFs export" {
+    provide { std.sys.MemFs(), std.sys.Net.Live, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let vrig = bloodstone_hardware.VirtualBeamline.demo_rig(0.0)
+        let plate = SamplePlate.demo_plate()
+        let p0 = vrig.plate.slot_true_stage_xy(0u64, 0u64)
+        let p1 = vrig.plate.slot_true_stage_xy(0u64, 3u64)
+        let p2 = vrig.plate.slot_true_stage_xy(2u64, 3u64)
+        let fids = [
+            FiducialPoint { coord: SlotCoord { row: 0u64, col: 0u64 }, measured_x_mm: p0.0, measured_y_mm: p0.1 },
+            FiducialPoint { coord: SlotCoord { row: 0u64, col: 3u64 }, measured_x_mm: p1.0, measured_y_mm: p1.1 },
+            FiducialPoint { coord: SlotCoord { row: 2u64, col: 3u64 }, measured_x_mm: p2.0, measured_y_mm: p2.1 },
+        ]
+        plate.calibration = match FiducialCalibration.fit(plate.pitch_x_mm, plate.pitch_y_mm, fids) {
+            .Ok(c) => c
+            .Err(_) => { assert false; return }
+        }
+
+        let rig = bloodstone_hardware.ActiveRig.Simulated(vrig)
+        let plan = SweepPlan.azimuth_4pt_calib()
+        let coords = [
+            SlotCoord { row: 0u64, col: 0u64 },
+            SlotCoord { row: 0u64, col: 2u64 },
+            SlotCoord { row: 1u64, col: 1u64 },
+        ]
+
+        let results = execute_batch(
+            mut rig,
+            plate,
+            coords,
+            plan,
+            bloodstone_core.DetectorGeometry.pilatus_100k(12.0),
+            bloodstone_core.ProjectionConfig.default(),
+            bloodstone_analysis.SpotFinderConfig.default(),
+            || -> bool { false },
+            |_ev: RunEvent| -> () {},
+        )
+        bloodstone_hardware.ActiveRig.close(move rig)
+        assert results.len() == 3u64
+
+        let rv = results.view_of()
+        match rv[0u64].fit {
+            .Some(fit) => assert std.f64.abs(fit.miscut_deg.value - 0.42) < 0.02
+            .None => assert false
+        }
+        match rv[1u64].fit {
+            .Some(fit) => assert std.f64.abs(fit.miscut_deg.value - 0.35) < 0.02
+            .None => assert false
+        }
+        match rv[2u64].error {
+            .Some(_) => ()
+            .None => assert false
+        }
+
+        let _ = try std.sys.Fs.make_dir_all("/out")
+        match write_batch_csv("/out/batch.csv", rv) { .Ok(_) => (), .Err(_) => assert false }
+        match write_batch_json("/out/batch.json", plate.name, rv) { .Ok(_) => (), .Err(_) => assert false }
+        match plate.save_json("/out/plate.json") { .Ok(_) => (), .Err(_) => assert false }
+        match SamplePlate.load_json("/out/plate.json") {
+            .Ok(loaded) => assert loaded.loaded_count() == 6u64
+            .Err(_) => assert false
+        }
+    }
+}

@@ -1,0 +1,35 @@
+namespace bloodstone_storage
+
+@derive(std.Json)
+pub struct PostProcessSession {
+    pub version: u32
+    pub source_paths: std.Vec<str>
+    pub crystal: bloodstone_core.Crystal
+    pub surface_hkl: bloodstone_core.Hkl
+    pub detector: bloodstone_core.DetectorGeometry
+    pub analysis_mask: bloodstone_analysis.AnalysisMask
+    pub spot_finder_cfg: bloodstone_analysis.SpotFinderConfig
+    pub detected_spots: std.Vec<bloodstone_analysis.DetectedSpot>
+    pub fit_result: Option<bloodstone_analysis.GlobalFitResult>
+}
+
+pub fn PostProcessSession.save_json(sess: PostProcessSession, path: str) -> Result<(), StorageError> needs { std.sys.Fs } {
+    let json = std.json.encode_pretty(sess)
+    let w_opt: Option<()> = try std.sys.Fs.write(path, std.bytes.of_str(json))
+    match w_opt {
+        .Some(_) => .Ok(())
+        .None => .Err(StorageError.new("failed to write session JSON: $path"))
+    }
+}
+
+pub fn PostProcessSession.load_json(path: str) -> Result<PostProcessSession, StorageError> needs { std.sys.Fs } {
+    let t_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let text = match t_opt {
+        .Some(t) => t
+        .None => return .Err(StorageError.new("failed to read session JSON: $path"))
+    }
+    match try std.json.decode<PostProcessSession>(text) {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err(StorageError.new("failed to parse session JSON: $path"))
+    }
+}

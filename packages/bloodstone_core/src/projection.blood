@@ -1,0 +1,267 @@
+namespace bloodstone_core
+
+// hc in keV * Angstrom (12.39841984 keV*A).
+pub const HC_KEV_ANGSTROM: f64 = 12.39841984
+
+@derive(Copy, Eq, Hash, std.Json)
+pub struct Hkl {
+    pub h: i32
+    pub k: i32
+    pub l: i32
+}
+
+pub fn Hkl.new(h: i32, k: i32, l: i32) -> Hkl {
+    Hkl { h: h, k: k, l: l }
+}
+
+pub fn Hkl.is_zero(v: Hkl) -> bool {
+    v.h == 0i32 && v.k == 0i32 && v.l == 0i32
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct ProjectionConfig {
+    pub n_max: i32
+    pub min_energy_kev: f64
+    pub max_energy_kev: f64
+    pub min_f2: f64
+}
+
+pub fn ProjectionConfig.default() -> ProjectionConfig {
+    ProjectionConfig {
+        n_max: 6i32,
+        min_energy_kev: 3.0,
+        max_energy_kev: 30.0,
+        min_f2: 1.0e-6,
+    }
+}
+
+pub fn ProjectionConfig.pppl_real_rig(threshold_kev: f64) -> ProjectionConfig {
+    ProjectionConfig {
+        n_max: 8i32,
+        min_energy_kev: clamp_f64(threshold_kev, 2.0, 15.0),
+        max_energy_kev: 45.0,
+        min_f2: 1.0e-6,
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct ProjectedSpot {
+    pub hkl: Hkl
+    pub x_mm: f64
+    pub y_mm: f64
+    pub x_px: f64
+    pub y_px: f64
+    pub bragg_rad: f64
+    pub energy_kev: f64
+    pub d_spacing_angstrom: f64
+    pub rel_intensity: f64
+    pub on_detector: bool
+}
+
+// Canonicalize (h, k, l) up to sign so Friedel pairs map to one entry.
+pub fn canonical_hkl(hkl: Hkl) -> Hkl {
+    if hkl.h != 0i32 {
+        if hkl.h < 0i32 { Hkl.new(-hkl.h, -hkl.k, -hkl.l) } else { hkl }
+    } else if hkl.k != 0i32 {
+        if hkl.k < 0i32 { Hkl.new(-hkl.h, -hkl.k, -hkl.l) } else { hkl }
+    } else if hkl.l < 0i32 {
+        Hkl.new(-hkl.h, -hkl.k, -hkl.l)
+    } else {
+        hkl
+    }
+}
+
+@derive(Copy)
+pub struct FrameProjector {
+    priv m: Mat3
+    priv beam_dir: Vec3
+    priv det_center: Vec3
+    priv det_right: Vec3
+    priv det_up: Vec3
+    priv det_normal: Vec3
+    priv detector: DetectorGeometry
+}
+
+pub fn FrameProjector.new(
+    crystal: Crystal,
+    orientation: SampleOrientation,
+    detector: DetectorGeometry,
+) -> FrameProjector {
+    let eff_det = detector.with_lever_arm(orientation.kinematics, orientation.stage_az_rad)
+    let b = crystal.lattice.b_matrix()
+    let r_total = orientation.crystal_to_lab(crystal)
+    let axes = eff_det.axes_lab()
+    FrameProjector {
+        m: r_total.mul_mat(b),
+        beam_dir: Vec3.unit_z(),
+        det_center: eff_det.center_lab_mm(),
+        det_right: axes.0,
+        det_up: axes.1,
+        det_normal: axes.2,
+        detector: eff_det,
+    }
+}
+
+pub fn FrameProjector.project_hkl(
+    proj: FrameProjector,
+    hkl: Hkl,
+    d_spacing_opt: Option<f64>,
+) -> Option<ProjectedSpot> {
+    if hkl.is_zero() {
+        return .None
+    }
+    let g_lab = proj.m.mul_vec(Vec3.new(hkl.h.to_f64(), hkl.k.to_f64(), hkl.l.to_f64()))
+    let g_norm = g_lab.norm()
+    if g_norm <= 1.0e-12 {
+        return .None
+    }
+
+    let d_spacing = match d_spacing_opt {
+        .Some(d) => d
+        .None => 1.0 / g_norm
+    }
+    let normal = g_lab.scale(1.0 / g_norm)
+    let dot = normal.dot(proj.beam_dir)
+    if dot < 0.0 {
+        normal = normal.neg()
+        dot = -dot
+    }
+    if dot <= 1.0e-9 {
+        return .None
+    }
+
+    let bragg_rad = std.f64.asin(clamp_f64(dot, 0.0, 1.0))
+    let sin_theta = std.f64.sin(bragg_rad)
+    let energy_kev = HC_KEV_ANGSTROM / (2.0 * d_spacing * sin_theta)
+
+    let ray = proj.beam_dir.sub(normal.scale(2.0 * dot))
+    let denom = ray.dot(proj.det_normal)
+    if std.f64.abs(denom) < 1.0e-12 {
+        return .None
+    }
+
+    let t = proj.det_center.dot(proj.det_normal) / denom
+    if t <= 0.0 {
+        return .None
+    }
+
+    let hit = ray.scale(t)
+    let rel = hit.sub(proj.det_center)
+    let x_mm = rel.dot(proj.det_right)
+    let y_mm = rel.dot(proj.det_up)
+    let px = proj.detector.mm_to_px(x_mm, y_mm)
+    let on_detector = proj.detector.in_bounds(px.0, px.1)
+
+    .Some(ProjectedSpot {
+        hkl: hkl,
+        x_mm: x_mm,
+        y_mm: y_mm,
+        x_px: px.0,
+        y_px: px.1,
+        bragg_rad: bragg_rad,
+        energy_kev: energy_kev,
+        d_spacing_angstrom: d_spacing,
+        rel_intensity: 0.0,
+        on_detector: on_detector,
+    })
+}
+
+@derive(Copy, Eq)
+pub struct AllowedReflection {
+    pub hkl: Hkl
+    pub d_spacing_angstrom: f64
+    pub f2: f64
+}
+
+pub fn enumerate_allowed_reflections(
+    crystal: Crystal,
+    cfg: ProjectionConfig,
+) -> std.Vec<AllowedReflection> {
+    let seen = std.Set.with_capacity<Hkl>(256u64)
+    let refs = std.Vec.new<AllowedReflection>()
+    let nm = cfg.n_max
+    let h = -nm
+    while h <= nm {
+        let k = -nm
+        while k <= nm {
+            let l = -nm
+            while l <= nm {
+                if !(h == 0i32 && k == 0i32 && l == 0i32) {
+                    let hkl = canonical_hkl(Hkl.new(h, k, l))
+                    if std.Set.insert<Hkl>(mut seen, hkl) {
+                        let f2 = crystal.structure_factor_sq(hkl)
+                        if f2 >= cfg.min_f2 {
+                            let d = crystal.d_spacing(hkl)
+                            if std.f64.is_finite(d) && d > 0.0 {
+                                refs.push(AllowedReflection {
+                                    hkl: hkl,
+                                    d_spacing_angstrom: d,
+                                    f2: f2,
+                                })
+                            }
+                        }
+                    }
+                }
+                l = l + 1i32
+            }
+            k = k + 1i32
+        }
+        h = h + 1i32
+    }
+
+    refs.sort_by(|a: AllowedReflection, b: AllowedReflection| -> std.Ordering {
+        if a.f2 > b.f2 {
+            .Less
+        } else if a.f2 < b.f2 {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+    refs
+}
+
+pub fn project_reflections(
+    reflections: [AllowedReflection],
+    projector: FrameProjector,
+    cfg: ProjectionConfig,
+) -> std.Vec<ProjectedSpot> {
+    let raw_spots = std.Vec.new<ProjectedSpot>()
+    let raw_f2 = std.Vec.new<f64>()
+    let max_f2 = 0.0
+
+    for i in 0..reflections.len() {
+        let r = reflections[i]
+        match projector.project_hkl(r.hkl, .Some(r.d_spacing_angstrom)) {
+            .Some(spot) => {
+                if spot.energy_kev >= cfg.min_energy_kev && spot.energy_kev <= cfg.max_energy_kev {
+                    if r.f2 > max_f2 {
+                        max_f2 = r.f2
+                    }
+                    raw_spots.push(spot)
+                    raw_f2.push(r.f2)
+                }
+            }
+            .None => ()
+        }
+    }
+
+    let inv_max = if max_f2 > 0.0 { 1.0 / max_f2 } else { 0.0 }
+    let out = std.Vec.with_capacity<ProjectedSpot>(raw_spots.len())
+    for i in 0..raw_spots.len() {
+        let sp = raw_spots[i]
+        out.push(ProjectedSpot { rel_intensity: raw_f2[i] * inv_max, ..sp })
+    }
+    out
+}
+
+pub fn project_laue_pattern(
+    crystal: Crystal,
+    orientation: SampleOrientation,
+    detector: DetectorGeometry,
+    cfg: ProjectionConfig,
+) -> std.Vec<ProjectedSpot> {
+    let projector = FrameProjector.new(crystal, orientation, detector)
+    let reflections = enumerate_allowed_reflections(crystal, cfg)
+    project_reflections(reflections.view_of(), projector, cfg)
+}

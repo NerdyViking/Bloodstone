@@ -1,0 +1,284 @@
+namespace bloodstone_hardware
+
+pub struct VirtualSample {
+    pub crystal: bloodstone_core.Crystal
+    pub true_orientation: bloodstone_core.SampleOrientation
+    pub pinhole_radius_mm: f64
+}
+
+pub struct VirtualSlot {
+    pub row: u64
+    pub col: u64
+    pub sample: Option<VirtualSample>
+}
+
+pub struct VirtualPlateTruth {
+    pub rows: u64
+    pub cols: u64
+    pub pitch_x_mm: f64
+    pub pitch_y_mm: f64
+    pub origin_x_mm: f64
+    pub origin_y_mm: f64
+    pub skew_rad: f64
+    pub slots: std.Vec<VirtualSlot>
+}
+
+pub fn VirtualPlateTruth.slot_true_stage_xy(plate: VirtualPlateTruth, row: u64, col: u64) -> (f64, f64) {
+    let lx = col.to_f64() * plate.pitch_x_mm
+    let ly = row.to_f64() * plate.pitch_y_mm
+    let sc = std.f64.sin_cos(plate.skew_rad)
+    (
+        plate.origin_x_mm + sc.1 * lx - sc.0 * ly,
+        plate.origin_y_mm + sc.0 * lx + sc.1 * ly,
+    )
+}
+
+pub fn VirtualPlateTruth.sample_at_stage_xy(plate: VirtualPlateTruth, x_mm: f64, y_mm: f64) -> Option<VirtualSample> {
+    for slot in plate.slots {
+        match slot.sample {
+            .Some(sample) => {
+                let sxy = plate.slot_true_stage_xy(slot.row, slot.col)
+                if bloodstone_core.hypot_f64(x_mm - sxy.0, y_mm - sxy.1) <= sample.pinhole_radius_mm {
+                    return .Some(sample.clone())
+                }
+            }
+            .None => ()
+        }
+    }
+    .None
+}
+
+pub struct VirtualBeamline {
+    pub pose: StagePose
+    pub soft_limits: std.Vec<Option<AxisLimits>>
+    pub true_detector: bloodstone_core.DetectorGeometry
+    pub plate: VirtualPlateTruth
+    pub threshold_kev: f64
+    pub proj_cfg: bloodstone_core.ProjectionConfig
+    pub sim_time_scale: f64
+    pub frame_counter: u64
+}
+
+priv fn make_vsample(
+    crystal: bloodstone_core.Crystal,
+    hkl: bloodstone_core.Hkl,
+    miscut_deg: f64,
+    miscut_az_deg: f64,
+    az_deg: f64,
+) -> Option<VirtualSample> {
+    let o = bloodstone_core.SampleOrientation {
+        miscut_rad: bloodstone_core.deg_to_rad(miscut_deg),
+        miscut_azimuth_rad: bloodstone_core.deg_to_rad(miscut_az_deg),
+        azimuth_rad: bloodstone_core.deg_to_rad(az_deg),
+        ..bloodstone_core.SampleOrientation.nominal(hkl)
+    }
+    .Some(VirtualSample { crystal: crystal.clone(), true_orientation: o, pinhole_radius_mm: 2.5 })
+}
+
+pub fn VirtualBeamline.demo_rig(sim_time_scale: f64) -> VirtualBeamline {
+    let slots = std.Vec.with_capacity<VirtualSlot>(12u64)
+    for row in 0..3 {
+        for col in 0..4 {
+            let sample: Option<VirtualSample> = if row == 0u64 && col == 0u64 {
+                make_vsample(bloodstone_core.Crystal.diamond(), bloodstone_core.Hkl.new(1i32, 0i32, 0i32), 0.42, 135.0, 20.0)
+            } else if row == 0u64 && col == 1u64 {
+                make_vsample(bloodstone_core.Crystal.diamond(), bloodstone_core.Hkl.new(1i32, 1i32, 1i32), 0.68, 210.0, 15.0)
+            } else if row == 0u64 && col == 2u64 {
+                make_vsample(bloodstone_core.Crystal.diamond(), bloodstone_core.Hkl.new(1i32, 1i32, 3i32), 0.35, 25.0, 35.0)
+            } else if row == 0u64 && col == 3u64 {
+                make_vsample(bloodstone_core.Crystal.diamond(), bloodstone_core.Hkl.new(1i32, 0i32, 0i32), 0.08, 80.0, 10.0)
+            } else if row == 1u64 && col == 0u64 {
+                make_vsample(bloodstone_core.Crystal.silicon(), bloodstone_core.Hkl.new(1i32, 0i32, 0i32), 0.0, 45.0, 0.0)
+            } else if row == 1u64 && col == 2u64 {
+                make_vsample(bloodstone_core.Crystal.diamond(), bloodstone_core.Hkl.new(1i32, 1i32, 3i32), 0.85, 300.0, 50.0)
+            } else {
+                .None
+            }
+            slots.push(VirtualSlot { row: row, col: col, sample: sample })
+        }
+    }
+
+    let plate = VirtualPlateTruth {
+        rows: 3u64,
+        cols: 4u64,
+        pitch_x_mm: 8.0,
+        pitch_y_mm: 8.0,
+        origin_x_mm: 0.6,
+        origin_y_mm: -0.4,
+        skew_rad: bloodstone_core.deg_to_rad(1.4),
+        slots: slots,
+    }
+    let xy0 = plate.slot_true_stage_xy(0u64, 0u64)
+
+    let true_detector = bloodstone_core.DetectorGeometry {
+        pitch_rad: bloodstone_core.deg_to_rad(1.5),
+        yaw_rad: bloodstone_core.deg_to_rad(-1.2),
+        beam_center_x_px: 245.3,
+        beam_center_y_px: 96.3,
+        ..bloodstone_core.DetectorGeometry.pilatus_100k(12.45)
+    }
+
+    let lims = std.Vec.with_capacity<Option<AxisLimits>>(5u64)
+    for _ in 0..5 { lims.push(.None) }
+
+    VirtualBeamline {
+        pose: StagePose { x_mm: xy0.0, y_mm: xy0.1, az_deg: 0.0, tip_deg: 0.0, tilt_deg: 0.0 },
+        soft_limits: lims,
+        true_detector: true_detector,
+        plate: plate,
+        threshold_kev: 3.0,
+        proj_cfg: bloodstone_core.ProjectionConfig.default(),
+        sim_time_scale: sim_time_scale,
+        frame_counter: 0u64,
+    }
+}
+
+pub struct LoadedVirtualSpec {
+    pub row: u64
+    pub col: u64
+    pub crystal: bloodstone_core.Crystal
+    pub surface_hkl: bloodstone_core.Hkl
+    pub azimuth_deg: f64
+}
+
+pub fn VirtualBeamline.configure_grid(
+    mut rig: VirtualBeamline,
+    rows: u64,
+    cols: u64,
+    pitch_x_mm: f64,
+    pitch_y_mm: f64,
+    loaded: [LoadedVirtualSpec],
+) {
+    let r = if rows < 1u64 { 1u64 } else if rows > 8u64 { 8u64 } else { rows }
+    let c = if cols < 1u64 { 1u64 } else if cols > 8u64 { 8u64 } else { cols }
+    let slots = std.Vec.with_capacity<VirtualSlot>(r * c)
+    for row in 0..r {
+        for col in 0..c {
+            let found: Option<VirtualSample> = .None
+            for i in 0..loaded.len() {
+                if loaded[i].row == row && loaded[i].col == col {
+                    let miscut = if std.text.eq_ignore_ascii_case(loaded[i].crystal.name, "silicon") {
+                        0.0
+                    } else {
+                        0.25 + ((row * 3u64 + col) % 5u64).to_f64() * 0.14
+                    }
+                    let maz = ((row * 73u64 + col * 119u64) % 360u64).to_f64()
+                    found = make_vsample(loaded[i].crystal.clone(), loaded[i].surface_hkl, miscut, maz, loaded[i].azimuth_deg)
+                    break
+                }
+            }
+            slots.push(VirtualSlot { row: row, col: col, sample: found })
+        }
+    }
+    rig.plate = VirtualPlateTruth {
+        rows: r,
+        cols: c,
+        pitch_x_mm: bloodstone_core.max_f64(pitch_x_mm, 0.5),
+        pitch_y_mm: bloodstone_core.max_f64(pitch_y_mm, 0.5),
+        origin_x_mm: 0.6,
+        origin_y_mm: -0.4,
+        skew_rad: bloodstone_core.deg_to_rad(1.4),
+        slots: slots,
+    }
+}
+
+pub fn VirtualBeamline.pose(rig: VirtualBeamline) -> Result<StagePose, HardwareError> {
+    .Ok(rig.pose)
+}
+
+pub fn VirtualBeamline.move_absolute(mut rig: VirtualBeamline, axis: Axis, target: f64) -> Result<(), HardwareError> {
+    let idx = axis.index()
+    if idx < rig.soft_limits.len() {
+        match rig.soft_limits[idx] {
+            .Some(limits) => {
+                if !limits.contains(target) {
+                    return .Err(.SoftLimitExceeded { axis: axis, target: target, limits: limits })
+                }
+            }
+            .None => ()
+        }
+    }
+    rig.pose = rig.pose.with_axis(axis, target)
+    .Ok(())
+}
+
+pub fn VirtualBeamline.move_relative(mut rig: VirtualBeamline, axis: Axis, delta: f64) -> Result<(), HardwareError> {
+    rig.move_absolute(axis, rig.pose.get(axis) + delta)
+}
+
+pub fn VirtualBeamline.home_axis(mut rig: VirtualBeamline, axis: Axis) -> Result<(), HardwareError> {
+    rig.move_absolute(axis, 0.0)
+}
+
+pub fn VirtualBeamline.stop_all(mut _rig: VirtualBeamline) -> Result<(), HardwareError> {
+    .Ok(())
+}
+
+pub fn VirtualBeamline.soft_limits_for(rig: VirtualBeamline, axis: Axis) -> Option<AxisLimits> {
+    let idx = axis.index()
+    if idx < rig.soft_limits.len() { rig.soft_limits[idx] } else { .None }
+}
+
+pub fn VirtualBeamline.set_position_zero(mut rig: VirtualBeamline, axis: Axis) -> Result<(), HardwareError> {
+    rig.pose = rig.pose.with_axis(axis, 0.0)
+    .Ok(())
+}
+
+pub fn VirtualBeamline.set_threshold_kev(mut rig: VirtualBeamline, kev: f64) -> Result<(), HardwareError> {
+    if !std.f64.is_finite(kev) || kev <= 0.0 {
+        return .Err(.Io("invalid threshold energy"))
+    }
+    rig.threshold_kev = kev
+    .Ok(())
+}
+
+pub fn VirtualBeamline.acquire_frame(mut rig: VirtualBeamline, exposure_s: f64) -> Result<AcquiredFrame, HardwareError> {
+    if !std.f64.is_finite(exposure_s) || exposure_s <= 0.0 {
+        return .Err(.Io("exposure_s must be positive"))
+    }
+    rig.frame_counter = rig.frame_counter.wrapping_add(1u64)
+    let sim_cfg = bloodstone_sim.SimConfig {
+        exposure_s: exposure_s,
+        threshold_kev: rig.threshold_kev,
+        seed: 9000u64 + rig.frame_counter,
+        ..bloodstone_sim.SimConfig.default()
+    }
+    let sim_frame = match rig.plate.sample_at_stage_xy(rig.pose.x_mm, rig.pose.y_mm) {
+        .Some(sample) => {
+            let orient = bloodstone_core.SampleOrientation {
+                stage_az_rad: bloodstone_core.deg_to_rad(rig.pose.az_deg),
+                stage_tip_rad: bloodstone_core.deg_to_rad(rig.pose.tip_deg),
+                stage_tilt_rad: bloodstone_core.deg_to_rad(rig.pose.tilt_deg),
+                ..sample.true_orientation
+            }
+            bloodstone_sim.simulate_frame(sample.crystal, orient, rig.true_detector, rig.proj_cfg, sim_cfg)
+        }
+        .None => {
+            let empty_proj = bloodstone_core.ProjectionConfig { n_max: 0i32, ..rig.proj_cfg }
+            bloodstone_sim.simulate_frame(
+                bloodstone_core.Crystal.diamond(),
+                bloodstone_core.SampleOrientation.nominal(bloodstone_core.Hkl.new(1i32, 0i32, 0i32)),
+                rig.true_detector,
+                empty_proj,
+                sim_cfg,
+            )
+        }
+    }
+    .Ok(AcquiredFrame {
+        width: sim_frame.width,
+        height: sim_frame.height,
+        counts: sim_frame.counts,
+        exposure_s: exposure_s,
+        threshold_kev: rig.threshold_kev,
+    })
+}
+
+pub fn VirtualBeamline.dimensions(rig: VirtualBeamline) -> (u32, u32) {
+    (rig.true_detector.width_px, rig.true_detector.height_px)
+}
+
+pub fn VirtualBeamline.status_summary(rig: VirtualBeamline) -> str {
+    let w = rig.true_detector.width_px
+    let h = rig.true_detector.height_px
+    "Simulated Pilatus 100K (${w}x${h}) · Ready"
+}

@@ -1,0 +1,86 @@
+namespace bloodstone_ui
+
+priv fn parse_demo_view_arg() -> Option<str> needs { std.sys.Env } {
+    let args = std.os.args()
+    let av = args.view_of()
+    for i in 0..av.len() {
+        if av[i] == "--demo-view" && i + 1u64 < av.len() {
+            return .Some(av[i + 1u64].clone())
+        }
+    }
+    .None
+}
+
+priv fn has_cli_flag(flag: str) -> bool needs { std.sys.Env } {
+    let args = std.os.args()
+    let av = args.view_of()
+    for i in 0..av.len() {
+        if av[i] == flag {
+            return true
+        }
+    }
+    false
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    provide { ui.WindowHost } {
+        let state = new_app_state()
+        let demo_frozen = false
+        match parse_demo_view_arg() {
+            .Some(mode) => {
+                apply_demo_preset(mut state, mode)
+                if has_cli_flag("--headless-render") {
+                    demo_frozen = true
+                }
+            }
+            .None => ()
+        }
+
+        let runner = ui.app.Runner.open<ui.app.Main, AppMsg>()
+        defer runner.close()
+        let spec = ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size.new(1360.0f32, 820.0f32),
+                initial_origin: .None,
+                min: .Some(ui.app.Size.new(960.0f32, 620.0f32)),
+                toolbar: .None,
+                close: .Close,
+                visible: true,
+                tabbed: false,
+            },
+            theme: .Dark,
+            motion: .Full,
+            screen_share_private: false,
+            capacity: 2048u64,
+        }
+
+        let alive = true
+        while alive {
+            if state.texture_dirty && runner.is_open(ui.app.MAIN) {
+                runner.with_window(ui.app.MAIN, |mut w: ui.Window| -> () {
+                    state.image_id = w.replace_image(state.image_id, state.rgba.view_of(), state.det_w.to_u64(), state.det_h.to_u64())
+                })
+                state.texture_dirty = false
+                runner.invalidate(ui.app.MAIN)
+            }
+            alive = runner.next(
+                mut state,
+                |s: AppState, mut sh: ui.app.Shell<ui.app.Main, AppMsg>| -> () {
+                    sh.window_with(ui.app.MAIN, "Bloodstone · Pure Blood Laue XRD Studio", spec)
+                    if s.live_integrating {
+                        sh.every("live_tick", std.time.millis(350i64), .LiveTick)
+                    }
+                },
+                |_id: ui.app.Main, s: AppState, mut v: ui.View<AppMsg>| -> () {
+                    draw_app(s, mut v)
+                },
+                |mut s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>| -> () {
+                    if !demo_frozen {
+                        handle_msg(mut s, move msg, mut cmds)
+                    }
+                },
+            )
+        }
+        0u8
+    }
+}

@@ -1,0 +1,268 @@
+namespace bloodstone_analysis
+
+pub struct RadialBackground {
+    pub width: u32
+    pub height: u32
+    pub beam_center_x_px: f64
+    pub beam_center_y_px: f64
+    pub residual: std.Vec<f32>
+    pub radial_bg: std.Vec<f32>
+    pub radial_noise: std.Vec<f32>
+    pub profile_bg: std.Vec<f32>
+    pub profile_noise: std.Vec<f32>
+}
+
+pub fn estimate_beam_center_masked(
+    width: u32,
+    height: u32,
+    counts: [i32],
+    mask: AnalysisMask,
+) -> (f64, f64) {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0u64 || h == 0u64 || counts.len() < w * h {
+        return (width.to_f64() * 0.5, height.to_f64() * 0.5)
+    }
+
+    let best_mean = -1.0e300
+    let best_x = w / 2u64
+    let best_y = h / 2u64
+
+    for y in 0..h {
+        let y0 = if y > 0u64 { y - 1u64 } else { 0u64 }
+        let y1 = if y + 1u64 < h { y + 1u64 } else { h - 1u64 }
+        for x in 0..w {
+            if !mask.allows(x.to_u32(), y.to_u32(), width, height) {
+                continue
+            }
+            let x0 = if x > 0u64 { x - 1u64 } else { 0u64 }
+            let x1 = if x + 1u64 < w { x + 1u64 } else { w - 1u64 }
+            let sum = 0.0
+            let n = 0u64
+            for ny in y0..=y1 {
+                let row = ny * w
+                for nx in x0..=x1 {
+                    if !mask.allows(nx.to_u32(), ny.to_u32(), width, height) {
+                        continue
+                    }
+                    let v = counts[row + nx]
+                    if v >= 0i32 {
+                        sum = sum + v.to_f64()
+                        n = n + 1u64
+                    }
+                }
+            }
+            if n > 0u64 {
+                let mean = sum / n.to_f64()
+                if mean > best_mean {
+                    best_mean = mean
+                    best_x = x
+                    best_y = y
+                }
+            }
+        }
+    }
+
+    let r_lim = 12i64
+    let bx_i = best_x.to_i64()
+    let by_i = best_y.to_i64()
+    let w_i = w.to_i64()
+    let h_i = h.to_i64()
+    let x_min = (if bx_i - r_lim < 0i64 { 0i64 } else { bx_i - r_lim }).to_u64()
+    let x_max = (if bx_i + r_lim >= w_i { w_i - 1i64 } else { bx_i + r_lim }).to_u64()
+    let y_min = (if by_i - r_lim < 0i64 { 0i64 } else { by_i - r_lim }).to_u64()
+    let y_max = (if by_i + r_lim >= h_i { h_i - 1i64 } else { by_i + r_lim }).to_u64()
+
+    let local_max = 0.0
+    for y in y_min..=y_max {
+        let dy = y.to_f64() - best_y.to_f64()
+        for x in x_min..=x_max {
+            let dx = x.to_f64() - best_x.to_f64()
+            if dx * dx + dy * dy > 144.0 || !mask.allows(x.to_u32(), y.to_u32(), width, height) {
+                continue
+            }
+            let v = counts[y * w + x]
+            if v >= 0i32 && v.to_f64() > local_max {
+                local_max = v.to_f64()
+            }
+        }
+    }
+
+    let thresh = local_max * 0.25
+    let w_sum = 0.0
+    let x_sum = 0.0
+    let y_sum = 0.0
+
+    for y in y_min..=y_max {
+        let dy = y.to_f64() - best_y.to_f64()
+        for x in x_min..=x_max {
+            let dx = x.to_f64() - best_x.to_f64()
+            if dx * dx + dy * dy > 144.0 || !mask.allows(x.to_u32(), y.to_u32(), width, height) {
+                continue
+            }
+            let v = counts[y * w + x]
+            if v >= 0i32 {
+                let vf = v.to_f64()
+                if vf >= thresh {
+                    w_sum = w_sum + vf
+                    x_sum = x_sum + vf * x.to_f64()
+                    y_sum = y_sum + vf * y.to_f64()
+                }
+            }
+        }
+    }
+
+    if w_sum > 0.0 {
+        (x_sum / w_sum, y_sum / w_sum)
+    } else {
+        (best_x.to_f64(), best_y.to_f64())
+    }
+}
+
+pub fn estimate_beam_center(width: u32, height: u32, counts: [i32]) -> (f64, f64) {
+    estimate_beam_center_masked(width, height, counts, AnalysisMask.default())
+}
+
+priv fn exact_median_f32(mut vals: std.Vec<f32>) -> f32 {
+    let n = vals.len()
+    if n == 0u64 {
+        return 0.0f32
+    }
+    vals.sort_by(|a: f32, b: f32| -> std.Ordering {
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+    let mid = n / 2u64
+    let upper = vals[mid]
+    if n % 2u64 == 1u64 {
+        upper
+    } else {
+        0.5f32 * (vals[mid - 1u64] + upper)
+    }
+}
+
+pub fn subtract_radial_median_masked(
+    width: u32,
+    height: u32,
+    counts: [i32],
+    beam_center_x: f64,
+    beam_center_y: f64,
+    mask: AnalysisMask,
+) -> RadialBackground {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let n_px = w * h
+    if n_px == 0u64 || counts.len() < n_px {
+        return RadialBackground {
+            width: width,
+            height: height,
+            beam_center_x_px: beam_center_x,
+            beam_center_y_px: beam_center_y,
+            residual: std.Vec.new<f32>(),
+            radial_bg: std.Vec.new<f32>(),
+            radial_noise: std.Vec.new<f32>(),
+            profile_bg: std.Vec.new<f32>(),
+            profile_noise: std.Vec.new<f32>(),
+        }
+    }
+
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let r0 = bloodstone_core.hypot_f64(0.0 - beam_center_x, 0.0 - beam_center_y)
+    let r1 = bloodstone_core.hypot_f64(wf - beam_center_x, 0.0 - beam_center_y)
+    let r2 = bloodstone_core.hypot_f64(0.0 - beam_center_x, hf - beam_center_y)
+    let r3 = bloodstone_core.hypot_f64(wf - beam_center_x, hf - beam_center_y)
+    let mr = bloodstone_core.max_f64(bloodstone_core.max_f64(r0, r1), bloodstone_core.max_f64(r2, r3))
+    let max_r = std.f64.ceil(mr).to_u64() + 1u64
+    let n_bins = max_r + 1u64
+
+    let bins = std.Vec.with_capacity<std.Vec<f32>>(n_bins)
+    for _ in 0..n_bins {
+        bins.push(std.Vec.new<f32>())
+    }
+    let radii = std.Vec.with_capacity<f64>(n_px)
+
+    for y in 0..h {
+        let dy = y.to_f64() - beam_center_y
+        let row_off = y * w
+        for x in 0..w {
+            let dx = x.to_f64() - beam_center_x
+            let r = bloodstone_core.hypot_f64(dx, dy)
+            radii.push(r)
+            let val = counts[row_off + x]
+            if val >= 0i32 && mask.allows(x.to_u32(), y.to_u32(), width, height) {
+                let b_raw = std.f64.round(r).to_u64()
+                let bin = if b_raw > max_r { max_r } else { b_raw }
+                bins[bin].push(val.to_f32())
+            }
+        }
+    }
+
+    let profile_bg = std.Vec.with_capacity<f32>(n_bins)
+    let profile_noise = std.Vec.with_capacity<f32>(n_bins)
+
+    for bin in 0..n_bins {
+        if bins[bin].len() == 0u64 {
+            profile_bg.push(0.0f32)
+            profile_noise.push(1.0f32)
+            continue
+        }
+        let bg = exact_median_f32(mut bins[bin])
+        for k in 0..bins[bin].len() {
+            let diff = bins[bin][k] - bg
+            bins[bin][k] = if diff < 0.0f32 { -diff } else { diff }
+        }
+        let mad = 1.4826f32 * exact_median_f32(mut bins[bin])
+        let bg_clamped = if bg > 1.0f32 { bg } else { 1.0f32 }
+        let pf_raw = std.f32.sqrt(bg_clamped)
+        let poisson_floor = if pf_raw > 1.0f32 { pf_raw } else { 1.0f32 }
+        profile_bg.push(bg)
+        profile_noise.push(if mad > poisson_floor { mad } else { poisson_floor })
+    }
+
+    let radial_bg = std.Vec.with_capacity<f32>(n_px)
+    let radial_noise = std.Vec.with_capacity<f32>(n_px)
+    let residual = std.Vec.with_capacity<f32>(n_px)
+
+    for y in 0..h {
+        let row_off = y * w
+        for x in 0..w {
+            let i = row_off + x
+            let r = radii[i]
+            let lo_raw = std.f64.floor(r).to_u64()
+            let lo = if lo_raw > max_r { max_r } else { lo_raw }
+            let hi = if lo + 1u64 > max_r { max_r } else { lo + 1u64 }
+            let t = (r - lo.to_f64()).to_f32()
+            let bg = profile_bg[lo] * (1.0f32 - t) + profile_bg[hi] * t
+            let noise = profile_noise[lo] * (1.0f32 - t) + profile_noise[hi] * t
+            radial_bg.push(bg)
+            radial_noise.push(if noise > 1.0f32 { noise } else { 1.0f32 })
+            if counts[i] < 0i32 || !mask.allows(x.to_u32(), y.to_u32(), width, height) {
+                residual.push(0.0f32)
+            } else {
+                residual.push(counts[i].to_f32() - bg)
+            }
+        }
+    }
+
+    RadialBackground {
+        width: width,
+        height: height,
+        beam_center_x_px: beam_center_x,
+        beam_center_y_px: beam_center_y,
+        residual: residual,
+        radial_bg: radial_bg,
+        radial_noise: radial_noise,
+        profile_bg: profile_bg,
+        profile_noise: profile_noise,
+    }
+}
+
+pub fn subtract_radial_median(
+    width: u32,
+    height: u32,
+    counts: [i32],
+    beam_center_x: f64,
+    beam_center_y: f64,
+) -> RadialBackground {
+    subtract_radial_median_masked(width, height, counts, beam_center_x, beam_center_y, AnalysisMask.default())
+}

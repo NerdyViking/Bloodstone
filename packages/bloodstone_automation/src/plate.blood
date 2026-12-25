@@ -1,0 +1,522 @@
+namespace bloodstone_automation
+
+@derive(Copy, Eq, std.Json)
+pub enum PlateKind {
+    Grid
+    CustomSingle
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    let n = if end > start { end - start } else { 0u64 }
+    let out = std.Vec.with_capacity<u8>(n)
+    for i in start..end { out.push(s.byte(i)) }
+    match try std.text.from_utf8(out) { .Ok(t) => t, .Err(_) => "" }
+}
+
+pub fn parse_hkl_str(input: str) -> Result<bloodstone_core.Hkl, str> {
+    let parts = std.Vec.new<str>()
+    let len = input.len()
+    let i = 0u64
+    while i < len {
+        while i < len {
+            let b = input.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 44u8 || b == 40u8 || b == 41u8 {
+                i = i + 1u64
+            } else {
+                break
+            }
+        }
+        if i >= len { break }
+        let start = i
+        while i < len {
+            let b = input.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 44u8 || b == 40u8 || b == 41u8 {
+                break
+            }
+            i = i + 1u64
+        }
+        parts.push(slice_str(input, start, i))
+    }
+    if parts.len() != 3u64 {
+        return .Err("Enter 3 integers for (h k l), e.g. \"1 1 3\".")
+    }
+    let pv = parts.view_of()
+    let vals = std.Vec.with_capacity<i32>(3u64)
+    for k in 0..3 {
+        let p = pv[k]
+        let n_opt: Option<i64> = try std.text.parse_i64(p)
+        let v = match n_opt {
+            .Some(x) => x
+            .None => return .Err("Invalid Miller index value: \"$p\"")
+        }
+        if v < -20i64 || v > 20i64 {
+            return .Err("Miller indices must be within [-20, 20].")
+        }
+        vals.push(v.to_i32())
+    }
+    let hkl = bloodstone_core.Hkl.new(vals[0u64], vals[1u64], vals[2u64])
+    if hkl.is_zero() {
+        return .Err("Surface Miller index cannot be (0 0 0).")
+    }
+    .Ok(hkl)
+}
+
+@derive(Copy, Eq, Hash, std.Json)
+pub struct SlotCoord {
+    pub row: u64
+    pub col: u64
+}
+
+pub fn SlotCoord.id(c: SlotCoord) -> str {
+    let r = if c.row > 25u64 { 25u64 } else { c.row }
+    let letter_buf = std.Vec.with_capacity<u8>(1u64)
+    letter_buf.push((65u64 + r).to_u8())
+    let letter = match try std.text.from_utf8(letter_buf) { .Ok(s) => s, .Err(_) => "A" }
+    let col_num = c.col + 1u64
+    "$letter$col_num"
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum SlotStatus {
+    Empty
+    Loaded
+    Checked
+    Running
+    Calibrated
+    Measured
+    Failed
+}
+
+pub fn SlotStatus.label(st: SlotStatus) -> str {
+    match st {
+        .Empty => "Empty"
+        .Loaded => "Loaded"
+        .Checked => "Checked"
+        .Running => "Running"
+        .Calibrated => "Calibrated"
+        .Measured => "Measured"
+        .Failed => "Failed"
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct SampleFitRecord {
+    pub miscut_deg: f64
+    pub miscut_sigma_deg: f64
+    pub miscut_azimuth_deg: f64
+    pub azimuth_deg: f64
+    pub azimuth_sigma_deg: f64
+    pub pitch_deg: f64
+    pub yaw_deg: f64
+    pub distance_mm: f64
+    pub rms_residual_px: f64
+    pub total_matches: u64
+}
+
+pub fn SampleFitRecord.from_fit(fit: bloodstone_analysis.GlobalFitResult) -> SampleFitRecord {
+    SampleFitRecord {
+        miscut_deg: fit.miscut_deg.value,
+        miscut_sigma_deg: fit.miscut_deg.sigma,
+        miscut_azimuth_deg: fit.miscut_azimuth_deg.value,
+        azimuth_deg: fit.azimuth_deg.value,
+        azimuth_sigma_deg: fit.azimuth_deg.sigma,
+        pitch_deg: fit.pitch_deg.value,
+        yaw_deg: fit.yaw_deg.value,
+        distance_mm: fit.distance_mm.value,
+        rms_residual_px: fit.rms_residual_px,
+        total_matches: fit.total_matches,
+    }
+}
+
+@derive(std.Json)
+pub struct SampleSlot {
+    pub coord: SlotCoord
+    pub sample_id: str
+    pub material_name: str
+    pub crystal: Option<bloodstone_core.Crystal>
+    pub surface_hkl: bloodstone_core.Hkl
+    pub initial_azimuth_deg: f64
+    pub notes: str
+    pub is_calibration_ref: bool
+    pub status: SlotStatus
+    pub last_fit: Option<SampleFitRecord>
+}
+
+pub fn SampleSlot.short_label(slot: SampleSlot) -> str {
+    match slot.crystal {
+        .Some(c) => {
+            let h = slot.surface_hkl.h
+            let k = slot.surface_hkl.k
+            let l = slot.surface_hkl.l
+            let tag = c.short_tag()
+            if tag == "C" { "$h $k $l" } else { "$tag $h $k $l" }
+        }
+        .None => "-"
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct FiducialPoint {
+    pub coord: SlotCoord
+    pub measured_x_mm: f64
+    pub measured_y_mm: f64
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct FiducialCalibration {
+    pub origin_x_mm: f64
+    pub origin_y_mm: f64
+    pub skew_rad: f64
+    pub rms_error_mm: f64
+    pub n_points: u64
+}
+
+pub fn FiducialCalibration.default() -> FiducialCalibration {
+    FiducialCalibration { origin_x_mm: 0.0, origin_y_mm: 0.0, skew_rad: 0.0, rms_error_mm: 0.0, n_points: 0u64 }
+}
+
+pub fn FiducialCalibration.fit(
+    pitch_x_mm: f64,
+    pitch_y_mm: f64,
+    fiducials: [FiducialPoint],
+) -> Result<FiducialCalibration, str> {
+    if fiducials.len() < 2u64 {
+        return .Err("At least 2 fiducial points are required.")
+    }
+    let n = fiducials.len().to_f64()
+    let px_sum = 0.0
+    let py_sum = 0.0
+    let qx_sum = 0.0
+    let qy_sum = 0.0
+    for i in 0..fiducials.len() {
+        let f = fiducials[i]
+        px_sum = px_sum + f.coord.col.to_f64() * pitch_x_mm
+        py_sum = py_sum + f.coord.row.to_f64() * pitch_y_mm
+        qx_sum = qx_sum + f.measured_x_mm
+        qy_sum = qy_sum + f.measured_y_mm
+    }
+    let pbx = px_sum / n
+    let pby = py_sum / n
+    let qbx = qx_sum / n
+    let qby = qy_sum / n
+
+    let dot_sum = 0.0
+    let cross_sum = 0.0
+    let spread_sq = 0.0
+    for i in 0..fiducials.len() {
+        let f = fiducials[i]
+        let ax = f.coord.col.to_f64() * pitch_x_mm - pbx
+        let ay = f.coord.row.to_f64() * pitch_y_mm - pby
+        let bx = f.measured_x_mm - qbx
+        let by = f.measured_y_mm - qby
+        dot_sum = dot_sum + ax * bx + ay * by
+        cross_sum = cross_sum + ax * by - ay * bx
+        spread_sq = spread_sq + ax * ax + ay * ay
+    }
+    if spread_sq < 1.0e-6 {
+        return .Err("Fiducial points must be distinct positions on the plate.")
+    }
+
+    let skew_rad = std.f64.atan2(cross_sum, dot_sum)
+    let sc = std.f64.sin_cos(skew_rad)
+    let s = sc.0
+    let c = sc.1
+    let ox = qbx - (c * pbx - s * pby)
+    let oy = qby - (s * pbx + c * pby)
+
+    let err_sq = 0.0
+    for i in 0..fiducials.len() {
+        let f = fiducials[i]
+        let lx = f.coord.col.to_f64() * pitch_x_mm
+        let ly = f.coord.row.to_f64() * pitch_y_mm
+        let dx = (ox + c * lx - s * ly) - f.measured_x_mm
+        let dy = (oy + s * lx + c * ly) - f.measured_y_mm
+        err_sq = err_sq + dx * dx + dy * dy
+    }
+
+    .Ok(FiducialCalibration {
+        origin_x_mm: ox,
+        origin_y_mm: oy,
+        skew_rad: skew_rad,
+        rms_error_mm: std.f64.sqrt(err_sq / n),
+        n_points: fiducials.len(),
+    })
+}
+
+pub fn FiducialCalibration.transform(cal: FiducialCalibration, lx: f64, ly: f64) -> (f64, f64) {
+    let sc = std.f64.sin_cos(cal.skew_rad)
+    (
+        cal.origin_x_mm + sc.1 * lx - sc.0 * ly,
+        cal.origin_y_mm + sc.0 * lx + sc.1 * ly,
+    )
+}
+
+@derive(std.Json)
+pub struct SamplePlate {
+    pub name: str
+    pub kind: PlateKind
+    pub rows: u64
+    pub cols: u64
+    pub pitch_x_mm: f64
+    pub pitch_y_mm: f64
+    pub calibration: FiducialCalibration
+    pub slots: std.Vec<SampleSlot>
+}
+
+priv fn make_empty_slot(row: u64, col: u64, notes: str) -> SampleSlot {
+    SampleSlot {
+        coord: SlotCoord { row: row, col: col },
+        sample_id: "",
+        material_name: "",
+        crystal: .None,
+        surface_hkl: bloodstone_core.Hkl.new(1i32, 0i32, 0i32),
+        initial_azimuth_deg: 0.0,
+        notes: notes.clone(),
+        is_calibration_ref: false,
+        status: .Empty,
+        last_fit: .None,
+    }
+}
+
+priv fn make_loaded_slot(
+    row: u64, col: u64, id: str, mat: str, crystal: bloodstone_core.Crystal,
+    hkl: bloodstone_core.Hkl, az: f64, is_ref: bool,
+) -> SampleSlot {
+    SampleSlot {
+        coord: SlotCoord { row: row, col: col },
+        sample_id: id.clone(),
+        material_name: mat.clone(),
+        crystal: .Some(crystal.clone()),
+        surface_hkl: hkl,
+        initial_azimuth_deg: az,
+        notes: "",
+        is_calibration_ref: is_ref,
+        status: .Loaded,
+        last_fit: .None,
+    }
+}
+
+pub fn SamplePlate.new_grid(name: str, rows: u64, cols: u64, pitch_x_mm: f64, pitch_y_mm: f64) -> SamplePlate {
+    let r = if rows < 1u64 { 1u64 } else if rows > 8u64 { 8u64 } else { rows }
+    let c = if cols < 1u64 { 1u64 } else if cols > 8u64 { 8u64 } else { cols }
+    let slots = std.Vec.with_capacity<SampleSlot>(r * c)
+    for row in 0..r {
+        for col in 0..c {
+            slots.push(make_empty_slot(row, col, ""))
+        }
+    }
+    SamplePlate {
+        name: name.clone(),
+        kind: .Grid,
+        rows: r,
+        cols: c,
+        pitch_x_mm: bloodstone_core.max_f64(pitch_x_mm, 0.5),
+        pitch_y_mm: bloodstone_core.max_f64(pitch_y_mm, 0.5),
+        calibration: FiducialCalibration.default(),
+        slots: slots,
+    }
+}
+
+pub fn SamplePlate.new_custom_single(
+    sample_id: str,
+    material_name: str,
+    crystal: bloodstone_core.Crystal,
+    surface_hkl: bloodstone_core.Hkl,
+) -> SamplePlate {
+    let slots = std.Vec.with_capacity<SampleSlot>(1u64)
+    slots.push(SampleSlot {
+        coord: SlotCoord { row: 0u64, col: 0u64 },
+        sample_id: sample_id.clone(),
+        material_name: material_name.clone(),
+        crystal: .Some(crystal.clone()),
+        surface_hkl: surface_hkl,
+        initial_azimuth_deg: 0.0,
+        notes: "Custom mount (manual XY)",
+        is_calibration_ref: false,
+        status: .Loaded,
+        last_fit: .None,
+    })
+    SamplePlate {
+        name: "Custom Single-Sample Mount",
+        kind: .CustomSingle,
+        rows: 1u64,
+        cols: 1u64,
+        pitch_x_mm: 8.0,
+        pitch_y_mm: 8.0,
+        calibration: FiducialCalibration.default(),
+        slots: slots,
+    }
+}
+
+pub fn SamplePlate.resize_grid(mut plate: SamplePlate, rows: u64, cols: u64) {
+    let r = if rows < 1u64 { 1u64 } else if rows > 8u64 { 8u64 } else { rows }
+    let c = if cols < 1u64 { 1u64 } else if cols > 8u64 { 8u64 } else { cols }
+    let next = std.Vec.with_capacity<SampleSlot>(r * c)
+    for row in 0..r {
+        for col in 0..c {
+            let coord = SlotCoord { row: row, col: col }
+            let found = false
+            for slot in plate.slots {
+                if slot.coord == coord {
+                    next.push(slot.clone())
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                next.push(make_empty_slot(row, col, ""))
+            }
+        }
+    }
+    plate.kind = .Grid
+    plate.rows = r
+    plate.cols = c
+    plate.slots = next
+}
+
+pub fn SamplePlate.loaded_count(plate: SamplePlate) -> u64 {
+    let n = 0u64
+    for slot in plate.slots {
+        match slot.crystal {
+            .Some(_) => n = n + 1u64
+            .None => ()
+        }
+    }
+    n
+}
+
+pub fn SamplePlate.stage_xy_for(plate: SamplePlate, coord: SlotCoord) -> (f64, f64) {
+    let lx = coord.col.to_f64() * plate.pitch_x_mm
+    let ly = coord.row.to_f64() * plate.pitch_y_mm
+    plate.calibration.transform(lx, ly)
+}
+
+pub fn SamplePlate.find_slot_index(plate: SamplePlate, coord: SlotCoord) -> Option<u64> {
+    let sv = plate.slots.view_of()
+    for i in 0..sv.len() {
+        if sv[i].coord == coord {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn SamplePlate.calibration_ref_coord(plate: SamplePlate) -> Option<SlotCoord> {
+    for slot in plate.slots {
+        if slot.is_calibration_ref {
+            match slot.crystal {
+                .Some(_) => return .Some(slot.coord)
+                .None => ()
+            }
+        }
+    }
+    .None
+}
+
+pub fn SamplePlate.set_calibration_ref(mut plate: SamplePlate, target: Option<SlotCoord>) {
+    for i in 0..plate.slots.len() {
+        let has_xtal = match plate.slots[i].crystal { .Some(_) => true, .None => false }
+        let is_target = match target {
+            .Some(c) => c == plate.slots[i].coord && has_xtal
+            .None => false
+        }
+        plate.slots[i].is_calibration_ref = is_target
+    }
+}
+
+pub fn SamplePlate.clear_slot_measurement(mut plate: SamplePlate, coord: SlotCoord) {
+    match plate.find_slot_index(coord) {
+        .Some(idx) => {
+            plate.slots[idx].last_fit = .None
+            let has_xtal = match plate.slots[idx].crystal { .Some(_) => true, .None => false }
+            plate.slots[idx].status = if has_xtal { .Loaded } else { .Empty }
+        }
+        .None => ()
+    }
+}
+
+pub fn SamplePlate.clear_all_measurements(mut plate: SamplePlate) {
+    for i in 0..plate.slots.len() {
+        plate.slots[i].last_fit = .None
+        let has_xtal = match plate.slots[i].crystal { .Some(_) => true, .None => false }
+        plate.slots[i].status = if has_xtal { .Loaded } else { .Empty }
+    }
+}
+
+pub fn SamplePlate.save_json(plate: SamplePlate, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let json = std.json.encode_pretty(plate)
+    let w_opt: Option<()> = try std.sys.Fs.write(path, std.bytes.of_str(json))
+    match w_opt {
+        .Some(_) => .Ok(())
+        .None => .Err("failed to write plate JSON: $path")
+    }
+}
+
+pub fn SamplePlate.load_json(path: str) -> Result<SamplePlate, str> needs { std.sys.Fs } {
+    let t_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let text = match t_opt {
+        .Some(t) => t
+        .None => return .Err("failed to read plate JSON: $path")
+    }
+    let plate = match try std.json.decode<SamplePlate>(text) {
+        .Ok(p) => p
+        .Err(_) => return .Err("failed to parse plate JSON: $path")
+    }
+    if plate.rows == 0u64 || plate.rows > 8u64 || plate.cols == 0u64 || plate.cols > 8u64 {
+        return .Err("invalid plate grid dimensions (expected 1..=8)")
+    }
+    if !std.f64.is_finite(plate.pitch_x_mm) || plate.pitch_x_mm <= 0.0
+        || !std.f64.is_finite(plate.pitch_y_mm) || plate.pitch_y_mm <= 0.0
+    {
+        return .Err("plate pitch_x_mm and pitch_y_mm must be finite and positive")
+    }
+    for slot in plate.slots {
+        if slot.surface_hkl.is_zero() {
+            return .Err("slot ${slot.coord.id()} has invalid surface_hkl (0 0 0)")
+        }
+        match slot.crystal {
+            .Some(c) => {
+                let vol = c.lattice.volume()
+                if !std.f64.is_finite(vol) || vol <= 1.0e-6 {
+                    return .Err("slot ${slot.coord.id()} contains an invalid crystal lattice")
+                }
+            }
+            .None => ()
+        }
+    }
+    .Ok(plate)
+}
+
+pub fn SamplePlate.demo_plate() -> SamplePlate {
+    let slots = std.Vec.with_capacity<SampleSlot>(12u64)
+    for row in 0..3 {
+        for col in 0..4 {
+            let slot = if row == 0u64 && col == 0u64 {
+                make_loaded_slot(0u64, 0u64, "SCD-01", "Diamond", bloodstone_core.Crystal.diamond(), bloodstone_core.Hkl.new(1i32, 0i32, 0i32), 18.0, false)
+            } else if row == 0u64 && col == 1u64 {
+                make_loaded_slot(0u64, 1u64, "SCD-02", "Diamond", bloodstone_core.Crystal.diamond(), bloodstone_core.Hkl.new(1i32, 1i32, 1i32), 13.0, false)
+            } else if row == 0u64 && col == 2u64 {
+                make_loaded_slot(0u64, 2u64, "SCD-03", "Diamond", bloodstone_core.Crystal.diamond(), bloodstone_core.Hkl.new(1i32, 1i32, 3i32), 33.0, false)
+            } else if row == 0u64 && col == 3u64 {
+                make_loaded_slot(0u64, 3u64, "SCD-04", "Diamond", bloodstone_core.Crystal.diamond(), bloodstone_core.Hkl.new(1i32, 0i32, 0i32), 8.0, false)
+            } else if row == 1u64 && col == 0u64 {
+                make_loaded_slot(1u64, 0u64, "SI-CAL", "Silicon", bloodstone_core.Crystal.silicon(), bloodstone_core.Hkl.new(1i32, 0i32, 0i32), 0.0, true)
+            } else if row == 1u64 && col == 2u64 {
+                make_loaded_slot(1u64, 2u64, "SCD-05", "Diamond", bloodstone_core.Crystal.diamond(), bloodstone_core.Hkl.new(1i32, 1i32, 3i32), 48.0, false)
+            } else {
+                make_empty_slot(row, col, "Empty pinhole")
+            }
+            slots.push(slot)
+        }
+    }
+    SamplePlate {
+        name: "PPPL 8mm Grid (3x4 Demo)",
+        kind: .Grid,
+        rows: 3u64,
+        cols: 4u64,
+        pitch_x_mm: 8.0,
+        pitch_y_mm: 8.0,
+        calibration: FiducialCalibration.default(),
+        slots: slots,
+    }
+}

@@ -1,0 +1,132 @@
+namespace bloodstone_storage
+
+test "Pilatus TIFF write and read round-trip preserves negative sentinels and stage metadata" {
+    provide { std.sys.MemFs() } {
+        let _ = try std.sys.Fs.make_dir_all("/data")
+        let counts = std.Vec.with_capacity<i32>(32u64)
+        for i in 0..32 {
+            if i == 0u64 { counts.push(-1i32) }
+            else if i == 15u64 { counts.push(98765i32) }
+            else { counts.push((i * 10u64).to_i32()) }
+        }
+        let frame = bloodstone_hardware.AcquiredFrame {
+            width: 8u32,
+            height: 4u32,
+            counts: counts,
+            exposure_s: 2.5,
+            threshold_kev: 9.5,
+        }
+        let pose = bloodstone_hardware.StagePose { x_mm: 25.0, y_mm: 20.0, az_deg: -1.5, tip_deg: 10.0, tilt_deg: 7.0 }
+        let desc = format_pilatus_description(frame, pose, 4u64, "SCD-01")
+        match write_pilatus_tiff_i32("/data/test.tif", frame, desc) {
+            .Ok(_) => ()
+            .Err(_) => assert false
+        }
+        match read_pilatus_tiff("/data/test.tif") {
+            .Ok(tf) => {
+                assert tf.frame.width == 8u32
+                assert tf.frame.height == 4u32
+                assert tf.frame.counts[0u64] == -1i32
+                assert tf.frame.counts[15u64] == 98765i32
+                assert std.f64.abs(tf.frame.exposure_s - 2.5) < 1.0e-5
+                assert std.f64.abs(tf.frame.threshold_kev - 9.5) < 1.0e-3
+                let meta = parse_pilatus_stage_metadata(tf.image_description)
+                assert std.f64.abs(meta.0.az_deg - (-1.5)) < 1.0e-4
+                assert meta.1 == 4u64
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "workspace folder scan, create, rename, and trash archive under MemFs" {
+    provide { std.sys.MemFs() } {
+        let _ = try std.sys.Fs.make_dir_all("/ws")
+        match create_workspace_folder("/ws", "scan_alpha") { .Ok(_) => (), .Err(_) => assert false }
+        let counts = std.Vec.with_capacity<i32>(4u64)
+        for _ in 0..4 { counts.push(10i32) }
+        let fr = bloodstone_hardware.AcquiredFrame { width: 2u32, height: 2u32, counts: counts, exposure_s: 1.0, threshold_kev: 9.5 }
+        let _ = write_pilatus_tiff_i32("/ws/scan_alpha/frame0.tif", fr, "# Exposure_time 1.0 s")
+        let _ = write_pilatus_tiff_i32("/ws/single.tif", fr, "# Exposure_time 1.0 s")
+
+        match scan_workspace_dir("/ws") {
+            .Ok(entries) => {
+                assert entries.len() == 2u64
+                assert entries.view_of()[0u64].name == "scan_alpha"
+                assert entries.view_of()[0u64].kind.badge_label() == "SCAN · 1x tif"
+                assert entries.view_of()[1u64].name == "single.tif"
+            }
+            .Err(_) => assert false
+        }
+
+        match rename_workspace_entry("/ws/single.tif", "renamed.tif") { .Ok(_) => (), .Err(_) => assert false }
+        match archive_to_workspace_trash("/ws", "/ws/renamed.tif") { .Ok(_) => (), .Err(_) => assert false }
+        match scan_workspace_dir("/ws") {
+            .Ok(entries) => assert entries.len() == 1u64
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "real Si(100) 5-frame scan calibration matches benchmark when BLOODSTONE_LAB_DATA_DIR present" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let scan_dir = match std.sys.Env.var("BLOODSTONE_LAB_DATA_DIR") {
+            .Some(v) => v
+            .None => "qdlLaueData_261218/silicon100_azScanReal_sample5_261218"
+        }
+        let present = match try std.sys.Fs.exists(scan_dir) { .Ok(b) => b, .Err(_) => false }
+        if !present {
+            return
+        }
+        let frames = match read_legacy_scan_dir(scan_dir) {
+            .Ok(fs) => fs
+            .Err(_) => return
+        }
+        assert frames.len() == 5u64
+
+        let si = bloodstone_core.Crystal.silicon()
+        let proj_cfg = bloodstone_core.ProjectionConfig.pppl_real_rig(9.5)
+        let finder_cfg = bloodstone_analysis.SpotFinderConfig.default()
+        let roi = bloodstone_analysis.AnalysisMask {
+            roi: .Some(bloodstone_analysis.ImageRoi { x_min: 35u32, y_min: 0u32, x_max: 355u32, y_max: 195u32 }),
+            exclusions: std.Vec.new<bloodstone_analysis.ExclusionRect>(),
+        }
+
+        let inputs = std.Vec.with_capacity<bloodstone_analysis.SweepFrameInput>(frames.len())
+        let est_cx = 210.0
+        let est_cy = 64.0
+        let fv = frames.view_of()
+        for i in 0..fv.len() {
+            let lf = fv[i]
+            let bc = bloodstone_analysis.estimate_beam_center_masked(lf.frame.width, lf.frame.height, lf.frame.counts.view_of(), roi)
+            if i == 2u64 { est_cx = bc.0; est_cy = bc.1 }
+            let spots = bloodstone_analysis.find_spots_masked(lf.frame.width, lf.frame.height, lf.frame.counts.view_of(), bc.0, bc.1, finder_cfg, roi).0
+            inputs.push(bloodstone_analysis.SweepFrameInput {
+                detected: spots,
+                stage_az_rad: bloodstone_core.deg_to_rad(lf.pose.az_deg),
+                stage_tip_rad: 0.0,
+                stage_tilt_rad: 0.0,
+            })
+        }
+
+        let init_orient = bloodstone_core.SampleOrientation {
+            kinematics: bloodstone_core.StageKinematics.pppl_yaw_rig(-40.0),
+            ..bloodstone_core.SampleOrientation.nominal(bloodstone_core.Hkl.new(1i32, 0i32, 0i32))
+        }
+        let init_det = bloodstone_core.DetectorGeometry {
+            beam_center_x_px: est_cx,
+            beam_center_y_px: est_cy,
+            ..bloodstone_core.DetectorGeometry.pilatus_100k(12.0)
+        }
+
+        match bloodstone_analysis.fit_sweep(si, init_orient, init_det, proj_cfg, inputs.view_of(), bloodstone_analysis.FitMask.reference_wafer_calib(true)) {
+            .Ok(fit) => {
+                assert std.f64.abs(fit.distance_mm.value - 9.462) < 0.25
+                assert fit.az_lever_arm_mm.value < -20.0 && fit.az_lever_arm_mm.value > -55.0
+                assert fit.rms_residual_px < 1.5
+                assert fit.total_matches >= 100u64
+            }
+            .Err(_) => assert false
+        }
+    }
+}

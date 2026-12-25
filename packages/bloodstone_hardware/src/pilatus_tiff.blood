@@ -1,0 +1,345 @@
+namespace bloodstone_hardware
+
+priv const MAX_IMAGE_PIXELS: u64 = 64000000u64
+
+pub struct TiffFrame {
+    pub frame: AcquiredFrame
+    pub image_description: str
+}
+
+priv fn read_u16(bytes: [u8], off: u64, le: bool) -> Result<u16, str> {
+    if off > bytes.len() || bytes.len() - off < 2u64 {
+        return .Err("unexpected EOF reading TIFF u16")
+    }
+    let b0 = bytes[off].to_u16()
+    let b1 = bytes[off + 1u64].to_u16()
+    if le {
+        .Ok(b0 | (b1 << 8u16))
+    } else {
+        .Ok((b0 << 8u16) | b1)
+    }
+}
+
+priv fn read_u32(bytes: [u8], off: u64, le: bool) -> Result<u32, str> {
+    if off > bytes.len() || bytes.len() - off < 4u64 {
+        return .Err("unexpected EOF reading TIFF u32")
+    }
+    let b0 = bytes[off].to_u32()
+    let b1 = bytes[off + 1u64].to_u32()
+    let b2 = bytes[off + 2u64].to_u32()
+    let b3 = bytes[off + 3u64].to_u32()
+    if le {
+        .Ok(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+    } else {
+        .Ok((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3)
+    }
+}
+
+priv fn read_u64(bytes: [u8], off: u64, le: bool) -> Result<u64, str> {
+    if off > bytes.len() || bytes.len() - off < 8u64 {
+        return .Err("unexpected EOF reading TIFF u64")
+    }
+    if le {
+        let lo = match read_u32(bytes, off, true) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+        let hi = match read_u32(bytes, off + 4u64, true) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+        .Ok(lo | (hi << 32u64))
+    } else {
+        let hi = match read_u32(bytes, off, false) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+        let lo = match read_u32(bytes, off + 4u64, false) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+        .Ok((hi << 32u64) | lo)
+    }
+}
+
+priv fn u32_bits_to_i32(bits: u32) -> i32 {
+    if bits <= 2147483647u32 {
+        bits.to_i32()
+    } else {
+        (bits.to_i64() - 4294967296i64).to_i32()
+    }
+}
+
+priv fn read_tag_scalar_u32(bytes: [u8], typ: u16, count: u32, raw_val_off: u64, le: bool) -> Result<u32, str> {
+    if count == 0u32 {
+        return .Ok(0u32)
+    }
+    if typ == 3u16 {
+        match read_u16(bytes, raw_val_off, le) {
+            .Ok(v) => .Ok(v.to_u32())
+            .Err(e) => .Err(e)
+        }
+    } else if typ == 1u16 {
+        if raw_val_off >= bytes.len() {
+            .Err("unexpected EOF reading TIFF byte")
+        } else {
+            .Ok(bytes[raw_val_off].to_u32())
+        }
+    } else {
+        read_u32(bytes, raw_val_off, le)
+    }
+}
+
+priv fn read_tag_u32_vec(bytes: [u8], typ: u16, count: u32, raw_val_off: u64, le: bool) -> Result<std.Vec<u32>, str> {
+    let cnt = count.to_u64()
+    let elem_size = if typ == 3u16 {
+        2u64
+    } else if typ == 4u16 {
+        4u64
+    } else {
+        return .Err("unsupported TIFF array tag type")
+    }
+    if cnt > MAX_IMAGE_PIXELS {
+        return .Err("TIFF array tag size overflow")
+    }
+    let total_bytes = cnt * elem_size
+    let start = if total_bytes <= 4u64 {
+        raw_val_off
+    } else {
+        match read_u32(bytes, raw_val_off, le) {
+            .Ok(v) => v.to_u64()
+            .Err(e) => return .Err(e)
+        }
+    }
+    if start > bytes.len() || bytes.len() - start < total_bytes {
+        return .Err("TIFF array tag extends past end of file")
+    }
+    let out = std.Vec.with_capacity<u32>(cnt)
+    for i in 0..cnt {
+        let o = start + i * elem_size
+        let v = if elem_size == 2u64 {
+            match read_u16(bytes, o, le) { .Ok(x) => x.to_u32(), .Err(e) => return .Err(e) }
+        } else {
+            match read_u32(bytes, o, le) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        }
+        out.push(v)
+    }
+    .Ok(out)
+}
+
+priv fn starts_with_prefix(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn first_token_after(s: str, start: u64) -> str {
+    let len = s.len()
+    let i = start
+    while i < len && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+        i = i + 1u64
+    }
+    let tok_start = i
+    while i < len && s.byte(i) != 32u8 && s.byte(i) != 9u8 && s.byte(i) != 13u8 && s.byte(i) != 10u8 {
+        i = i + 1u64
+    }
+    let out = std.Vec.with_capacity<u8>(i - tok_start)
+    for k in tok_start..i {
+        out.push(s.byte(k))
+    }
+    match try std.text.from_utf8(out) { .Ok(t) => t, .Err(_) => "" }
+}
+
+pub fn parse_pilatus_description(desc: str) -> (Option<f64>, Option<f64>) {
+    let exposure_s: Option<f64> = .None
+    let threshold_kev: Option<f64> = .None
+    let len = desc.len()
+    let i = 0u64
+    while i < len {
+        let ls = i
+        while i < len && desc.byte(i) != 10u8 {
+            i = i + 1u64
+        }
+        let le = i
+        if i < len { i = i + 1u64 }
+        let buf = std.Vec.with_capacity<u8>(le - ls)
+        for k in ls..le { buf.push(desc.byte(k)) }
+        let line = std.text.trim(match try std.text.from_utf8(buf) { .Ok(t) => t, .Err(_) => "" })
+        if starts_with_prefix(line, "# Exposure_time") {
+            let tok = first_token_after(line, 15u64)
+            match try std.num.parse_f64(tok) {
+                .Ok(v) => exposure_s = .Some(v)
+                .Err(_) => ()
+            }
+        }
+        if starts_with_prefix(line, "# Threshold_setting") {
+            let tok = first_token_after(line, 19u64)
+            match try std.num.parse_f64(tok) {
+                .Ok(v) => threshold_kev = .Some(if v > 100.0 { v / 1000.0 } else { v })
+                .Err(_) => ()
+            }
+        }
+    }
+    (exposure_s, threshold_kev)
+}
+
+pub fn read_pilatus_tiff_bytes(bytes: [u8]) -> Result<TiffFrame, str> {
+    if bytes.len() < 8u64 {
+        return .Err("file too short to be a TIFF")
+    }
+    let le = if bytes[0u64] == 73u8 && bytes[1u64] == 73u8 {
+        true
+    } else if bytes[0u64] == 77u8 && bytes[1u64] == 77u8 {
+        false
+    } else {
+        return .Err("invalid TIFF byte-order marker")
+    }
+    let magic = match read_u16(bytes, 2u64, le) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if magic != 42u16 {
+        return .Err("unsupported TIFF magic (expected 42)")
+    }
+    let ifd_off = match read_u32(bytes, 4u64, le) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+    let num_tags = match read_u16(bytes, ifd_off, le) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+
+    let width = 0u32
+    let height = 0u32
+    let bits_per_sample = 32u32
+    let compression = 1u32
+    let sample_format: Option<u32> = .None
+    let strip_offsets = std.Vec.new<u32>()
+    let strip_counts = std.Vec.new<u32>()
+    let description = ""
+
+    for i in 0..num_tags {
+        let entry = ifd_off + 2u64 + i * 12u64
+        if entry + 12u64 > bytes.len() {
+            return .Err("TIFF IFD entry extends past EOF")
+        }
+        let tag = match read_u16(bytes, entry, le) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let typ = match read_u16(bytes, entry + 2u64, le) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let cnt = match read_u32(bytes, entry + 4u64, le) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let val_off = entry + 8u64
+
+        if tag == 256u16 {
+            width = match read_tag_scalar_u32(bytes, typ, cnt, val_off, le) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else if tag == 257u16 {
+            height = match read_tag_scalar_u32(bytes, typ, cnt, val_off, le) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else if tag == 258u16 {
+            bits_per_sample = match read_tag_scalar_u32(bytes, typ, cnt, val_off, le) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else if tag == 259u16 {
+            compression = match read_tag_scalar_u32(bytes, typ, cnt, val_off, le) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else if tag == 270u16 {
+            let start = if cnt <= 4u32 {
+                val_off
+            } else {
+                match read_u32(bytes, val_off, le) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+            }
+            let cnt_u = cnt.to_u64()
+            if start <= bytes.len() && bytes.len() - start >= cnt_u {
+                let dbuf = std.Vec.with_capacity<u8>(cnt_u)
+                for k in 0..cnt_u {
+                    let b = bytes[start + k]
+                    if b == 0u8 { break }
+                    if b < 128u8 { dbuf.push(b) }
+                }
+                description = match try std.text.from_utf8(dbuf) { .Ok(s) => s, .Err(_) => "" }
+            }
+        } else if tag == 273u16 {
+            strip_offsets = match read_tag_u32_vec(bytes, typ, cnt, val_off, le) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else if tag == 279u16 {
+            strip_counts = match read_tag_u32_vec(bytes, typ, cnt, val_off, le) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else if tag == 339u16 {
+            let sf = match read_tag_scalar_u32(bytes, typ, cnt, val_off, le) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            sample_format = .Some(sf)
+        }
+    }
+
+    if compression != 1u32 {
+        return .Err("unsupported TIFF compression (only uncompressed = 1 supported)")
+    }
+    if width == 0u32 || height == 0u32 {
+        return .Err("TIFF missing valid width/height tags")
+    }
+    if strip_offsets.len() == 0u64 || strip_offsets.len() != strip_counts.len() {
+        return .Err("TIFF missing valid StripOffsets/StripByteCounts")
+    }
+
+    let w_u = width.to_u64()
+    let h_u = height.to_u64()
+    if w_u > MAX_IMAGE_PIXELS || h_u > MAX_IMAGE_PIXELS || w_u * h_u > MAX_IMAGE_PIXELS {
+        return .Err("TIFF image dimensions exceed maximum supported size (64M pixels)")
+    }
+    let n_px = w_u * h_u
+    if bits_per_sample != 32u32 && bits_per_sample != 64u32 {
+        return .Err("unsupported TIFF BitsPerSample (expected 32 or 64)")
+    }
+    let bytes_per_px = (bits_per_sample / 8u32).to_u64()
+    let expected_bytes = n_px * bytes_per_px
+
+    let cap = if expected_bytes < bytes.len() { expected_bytes } else { bytes.len() }
+    let raw = std.Vec.with_capacity<u8>(cap)
+    for si in 0..strip_offsets.len() {
+        let start = strip_offsets[si].to_u64()
+        let cnt = strip_counts[si].to_u64()
+        if start > bytes.len() || bytes.len() - start < cnt {
+            return .Err("TIFF strip extends past end of file")
+        }
+        for k in 0..cnt {
+            raw.push(bytes[start + k])
+        }
+    }
+    if raw.len() < expected_bytes {
+        return .Err("TIFF pixel buffer too short")
+    }
+
+    let rv = raw.view_of()
+    let counts = std.Vec.with_capacity<i32>(n_px)
+    if bits_per_sample == 32u32 {
+        let signed = match sample_format {
+            .Some(sf) => sf == 2u32
+            .None => true
+        }
+        for i in 0..n_px {
+            let bits = match read_u32(rv, i * 4u64, le) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if signed {
+                counts.push(u32_bits_to_i32(bits))
+            } else {
+                let c = if bits > 2147483647u32 { 2147483647u32 } else { bits }
+                counts.push(c.to_i32())
+            }
+        }
+    } else {
+        let signed = match sample_format {
+            .Some(sf) => sf == 2u32
+            .None => false
+        }
+        for i in 0..n_px {
+            let bits = match read_u64(rv, i * 8u64, le) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if signed {
+                let s = bits.to_i64()
+                let c = if s < -2147483648i64 { -2147483648i64 } else if s > 2147483647i64 { 2147483647i64 } else { s }
+                counts.push(c.to_i32())
+            } else {
+                let c = if bits > 2147483647u64 { 2147483647u64 } else { bits }
+                counts.push(c.to_i64().to_i32())
+            }
+        }
+    }
+
+    let meta = parse_pilatus_description(description)
+    let exp_s = match meta.0 { .Some(v) => v, .None => 1.0 }
+    let thr_kev = match meta.1 { .Some(v) => v, .None => 9.5 }
+
+    .Ok(TiffFrame {
+        frame: AcquiredFrame {
+            width: width,
+            height: height,
+            counts: counts,
+            exposure_s: exp_s,
+            threshold_kev: thr_kev,
+        },
+        image_description: description,
+    })
+}
+
+pub fn read_pilatus_tiff(path: str) -> Result<TiffFrame, str> needs { std.sys.Fs } {
+    let bytes_opt: Option<std.Vec<u8>> = try std.sys.Fs.read(path)
+    match bytes_opt {
+        .Some(bs) => read_pilatus_tiff_bytes(bs.view_of())
+        .None => .Err("failed to read TIFF file: $path")
+    }
+}

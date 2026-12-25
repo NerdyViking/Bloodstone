@@ -1,0 +1,238 @@
+namespace bloodstone_core
+
+@derive(Copy, Eq, std.Json)
+pub enum GeometryMode {
+    Transmission
+    BackReflection
+}
+
+// Full 6-DOF detector geometry and pixel mapping.
+// Beam travels along lab +z = (0, 0, 1).
+// Lab +x points right on detector, lab +y points up.
+// Image row 0 is at the top of the detector frame (y_px increases downward).
+@derive(Copy, Eq, std.Json)
+pub struct DetectorGeometry {
+    pub mode: GeometryMode
+    pub distance_mm: f64
+    pub pitch_rad: f64
+    pub yaw_rad: f64
+    pub roll_rad: f64
+    pub beam_center_x_px: f64
+    pub beam_center_y_px: f64
+    pub width_px: u32
+    pub height_px: u32
+    pub pixel_size_mm: f64
+}
+
+pub fn DetectorGeometry.pilatus_100k(distance_mm: f64) -> DetectorGeometry {
+    DetectorGeometry {
+        mode: .Transmission,
+        distance_mm: distance_mm,
+        pitch_rad: 0.0,
+        yaw_rad: 0.0,
+        roll_rad: 0.0,
+        beam_center_x_px: 243.5,
+        beam_center_y_px: 97.5,
+        width_px: 487u32,
+        height_px: 195u32,
+        pixel_size_mm: 0.172,
+    }
+}
+
+pub fn DetectorGeometry.center_lab_mm(det: DetectorGeometry) -> Vec3 {
+    let sign = match det.mode {
+        .Transmission => 1.0
+        .BackReflection => -1.0
+    }
+    Vec3.new(0.0, 0.0, sign * det.distance_mm)
+}
+
+pub fn DetectorGeometry.orientation(det: DetectorGeometry) -> Quat {
+    let q_pitch = Quat.from_axis_angle(Vec3.unit_x(), det.pitch_rad)
+    let q_yaw = Quat.from_axis_angle(Vec3.unit_y(), det.yaw_rad)
+    let q_roll = Quat.from_axis_angle(Vec3.unit_z(), det.roll_rad)
+    q_yaw.mul(q_pitch).mul(q_roll)
+}
+
+pub fn DetectorGeometry.axes_lab(det: DetectorGeometry) -> (Vec3, Vec3, Vec3) {
+    let m = det.orientation().to_mat3()
+    (m.mul_vec(Vec3.unit_x()), m.mul_vec(Vec3.unit_y()), m.mul_vec(Vec3.unit_z()))
+}
+
+pub fn DetectorGeometry.mm_to_px(det: DetectorGeometry, x_mm: f64, y_mm: f64) -> (f64, f64) {
+    (
+        det.beam_center_x_px + x_mm / det.pixel_size_mm,
+        det.beam_center_y_px - y_mm / det.pixel_size_mm,
+    )
+}
+
+pub fn DetectorGeometry.px_to_mm(det: DetectorGeometry, x_px: f64, y_px: f64) -> (f64, f64) {
+    (
+        (x_px - det.beam_center_x_px) * det.pixel_size_mm,
+        (det.beam_center_y_px - y_px) * det.pixel_size_mm,
+    )
+}
+
+pub fn DetectorGeometry.in_bounds(det: DetectorGeometry, x_px: f64, y_px: f64) -> bool {
+    x_px >= 0.0 && x_px < det.width_px.to_f64() && y_px >= 0.0 && y_px < det.height_px.to_f64()
+}
+
+pub fn DetectorGeometry.with_lever_arm(
+    det: DetectorGeometry,
+    kinematics: StageKinematics,
+    stage_az_rad: f64,
+) -> DetectorGeometry {
+    if kinematics.az_lever_arm_mm != 0.0 && stage_az_rad != 0.0 {
+        let d_eff = max_f64(det.distance_mm + kinematics.az_lever_arm_mm * std.f64.sin(stage_az_rad), 0.5)
+        DetectorGeometry { distance_mm: d_eff, ..det }
+    } else {
+        det
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum LabAxis {
+    PosX
+    NegX
+    PosY
+    NegY
+    PosZ
+    NegZ
+}
+
+pub fn LabAxis.unit_vec(axis: LabAxis) -> Vec3 {
+    match axis {
+        .PosX => Vec3.new(1.0, 0.0, 0.0)
+        .NegX => Vec3.new(-1.0, 0.0, 0.0)
+        .PosY => Vec3.new(0.0, 1.0, 0.0)
+        .NegY => Vec3.new(0.0, -1.0, 0.0)
+        .PosZ => Vec3.new(0.0, 0.0, 1.0)
+        .NegZ => Vec3.new(0.0, 0.0, -1.0)
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct StageKinematics {
+    pub az_axis: LabAxis
+    pub tip_axis: LabAxis
+    pub tilt_axis: LabAxis
+    pub az_lever_arm_mm: f64
+}
+
+pub fn StageKinematics.beam_roll_default() -> StageKinematics {
+    StageKinematics {
+        az_axis: .PosZ,
+        tip_axis: .PosX,
+        tilt_axis: .PosY,
+        az_lever_arm_mm: 0.0,
+    }
+}
+
+pub fn StageKinematics.pppl_yaw_rig(az_lever_arm_mm: f64) -> StageKinematics {
+    StageKinematics {
+        az_axis: .PosY,
+        tip_axis: .PosX,
+        tilt_axis: .PosZ,
+        az_lever_arm_mm: az_lever_arm_mm,
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct SampleOrientation {
+    pub surface_hkl: Hkl
+    pub in_plane_ref: Option<Hkl>
+    pub azimuth_rad: f64
+    pub miscut_rad: f64
+    pub miscut_azimuth_rad: f64
+    pub stage_az_rad: f64
+    pub stage_tip_rad: f64
+    pub stage_tilt_rad: f64
+    pub kinematics: StageKinematics
+}
+
+pub fn SampleOrientation.nominal(surface_hkl: Hkl) -> SampleOrientation {
+    SampleOrientation {
+        surface_hkl: surface_hkl,
+        in_plane_ref: .None,
+        azimuth_rad: 0.0,
+        miscut_rad: 0.0,
+        miscut_azimuth_rad: 0.0,
+        stage_az_rad: 0.0,
+        stage_tip_rad: 0.0,
+        stage_tilt_rad: 0.0,
+        kinematics: StageKinematics.beam_roll_default(),
+    }
+}
+
+priv fn fallback_in_plane_up(a: Mat3, u_z: Vec3) -> Vec3 {
+    let c0 = a.mul_vec(Vec3.new(0.0, 0.0, 1.0))
+    let p0 = c0.sub(u_z.scale(c0.dot(u_z)))
+    if p0.norm() > 1.0e-6 {
+        return p0.normalize()
+    }
+    let c1 = a.mul_vec(Vec3.new(1.0, 0.0, 0.0))
+    let p1 = c1.sub(u_z.scale(c1.dot(u_z)))
+    if p1.norm() > 1.0e-6 {
+        return p1.normalize()
+    }
+    let c2 = a.mul_vec(Vec3.new(0.0, 1.0, 0.0))
+    let p2 = c2.sub(u_z.scale(c2.dot(u_z)))
+    p2.normalize()
+}
+
+pub fn SampleOrientation.crystal_to_lab_alignment(orient: SampleOrientation, crystal: Crystal) -> Mat3 {
+    let b = crystal.lattice.b_matrix()
+    let a = crystal.lattice.a_matrix()
+    let h_vec = Vec3.new(
+        orient.surface_hkl.h.to_f64(),
+        orient.surface_hkl.k.to_f64(),
+        orient.surface_hkl.l.to_f64(),
+    )
+    let n_raw = b.mul_vec(h_vec)
+    let u_z = match n_raw.try_normalize(1.0e-12) {
+        .Some(u) => u
+        .None => Vec3.unit_z()
+    }
+
+    let ref_vec = match orient.in_plane_ref {
+        .Some(uvw) => {
+            let cand = a.mul_vec(Vec3.new(uvw.h.to_f64(), uvw.k.to_f64(), uvw.l.to_f64()))
+            let proj = cand.sub(u_z.scale(cand.dot(u_z)))
+            if proj.norm() > 1.0e-6 {
+                proj.normalize()
+            } else {
+                fallback_in_plane_up(a, u_z)
+            }
+        }
+        .None => fallback_in_plane_up(a, u_z)
+    }
+
+    let u_x = match ref_vec.cross(u_z).try_normalize(1.0e-12) {
+        .Some(u) => u
+        .None => Vec3.unit_x()
+    }
+    let u_y = u_z.cross(u_x).normalize()
+
+    // Columns [u_x, u_y, u_z] map lab -> crystal; transpose maps crystal -> lab.
+    Mat3.from_columns(u_x, u_y, u_z).transpose()
+}
+
+pub fn SampleOrientation.total_rotation(orient: SampleOrientation) -> Quat {
+    let q_az = Quat.from_axis_angle(Vec3.unit_z(), orient.azimuth_rad)
+    let sc = std.f64.sin_cos(orient.miscut_azimuth_rad)
+    let tilt_axis = Vec3.new(-sc.0, sc.1, 0.0)
+    let q_miscut = Quat.from_axis_angle(tilt_axis, orient.miscut_rad)
+
+    let q_stage_az = Quat.from_axis_angle(orient.kinematics.az_axis.unit_vec(), orient.stage_az_rad)
+    let q_stage_tip = Quat.from_axis_angle(orient.kinematics.tip_axis.unit_vec(), orient.stage_tip_rad)
+    let q_stage_tilt = Quat.from_axis_angle(orient.kinematics.tilt_axis.unit_vec(), orient.stage_tilt_rad)
+    let q_stage = q_stage_tilt.mul(q_stage_tip).mul(q_stage_az)
+
+    q_stage.mul(q_miscut).mul(q_az)
+}
+
+pub fn SampleOrientation.crystal_to_lab(orient: SampleOrientation, crystal: Crystal) -> Mat3 {
+    let r_align = orient.crystal_to_lab_alignment(crystal)
+    let q_total = orient.total_rotation()
+    q_total.to_mat3().mul_mat(r_align)
+}

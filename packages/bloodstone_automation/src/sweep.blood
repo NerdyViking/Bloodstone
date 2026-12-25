@@ -1,0 +1,197 @@
+namespace bloodstone_automation
+
+@derive(Copy, Eq, std.Json)
+pub enum SweepAxis {
+    Az
+    Tip
+    Tilt
+}
+
+pub fn SweepAxis.to_axis(sa: SweepAxis) -> bloodstone_hardware.Axis {
+    match sa {
+        .Az => .Az
+        .Tip => .Tip
+        .Tilt => .Tilt
+    }
+}
+
+pub fn SweepAxis.label(sa: SweepAxis) -> str {
+    match sa {
+        .Az => "Az"
+        .Tip => "Tip"
+        .Tilt => "Tilt"
+    }
+}
+
+@derive(std.Json)
+pub enum RangeMode {
+    StartEnd { start_deg: f64, end_deg: f64, step_deg: f64 }
+    SymmetricDelta { delta_deg: f64, step_deg: f64 }
+    ExplicitAngles(std.Vec<f64>)
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum SweepFitMode {
+    Full8Dof
+    SampleOnlyCalibrated
+    AcquireOnly
+}
+
+pub fn SweepFitMode.label(fm: SweepFitMode) -> str {
+    match fm {
+        .Full8Dof => "8-DOF Full"
+        .SampleOnlyCalibrated => "Sample Only"
+        .AcquireOnly => "Acquire Only"
+    }
+}
+
+@derive(std.Json)
+pub struct SweepPlan {
+    pub name: str
+    pub axis: SweepAxis
+    pub range: RangeMode
+    pub frame_exposure_s: f64
+    pub total_exposure_s: f64
+    pub threshold_kev: f64
+    pub settle_time_s: f64
+    pub position_tolerance_deg: f64
+    pub fit_mode: SweepFitMode
+    pub analysis_mask: bloodstone_analysis.AnalysisMask
+}
+
+pub fn SweepPlan.quick_snap() -> SweepPlan {
+    let angs = std.Vec.with_capacity<f64>(1u64)
+    angs.push(0.0)
+    SweepPlan {
+        name: "Quick Snap",
+        axis: .Az,
+        range: .ExplicitAngles(angs),
+        frame_exposure_s: 1.0,
+        total_exposure_s: 1.0,
+        threshold_kev: 3.0,
+        settle_time_s: 0.0,
+        position_tolerance_deg: 0.02,
+        fit_mode: .AcquireOnly,
+        analysis_mask: bloodstone_analysis.AnalysisMask.default(),
+    }
+}
+
+pub fn SweepPlan.azimuth_4pt_calib() -> SweepPlan {
+    let angs = std.Vec.with_capacity<f64>(4u64)
+    angs.push(0.0)
+    angs.push(90.0)
+    angs.push(180.0)
+    angs.push(270.0)
+    SweepPlan {
+        name: "4x Azimuth Calibration",
+        axis: .Az,
+        range: .ExplicitAngles(angs),
+        frame_exposure_s: 1.0,
+        total_exposure_s: 2.0,
+        threshold_kev: 3.0,
+        settle_time_s: 0.5,
+        position_tolerance_deg: 0.02,
+        fit_mode: .Full8Dof,
+        analysis_mask: bloodstone_analysis.AnalysisMask.default(),
+    }
+}
+
+pub fn SweepPlan.tip_rocking_default() -> SweepPlan {
+    SweepPlan {
+        name: "Tip Rocking +-2 deg",
+        axis: .Tip,
+        range: .SymmetricDelta { delta_deg: 2.0, step_deg: 0.5 },
+        frame_exposure_s: 1.0,
+        total_exposure_s: 2.0,
+        threshold_kev: 3.0,
+        settle_time_s: 0.5,
+        position_tolerance_deg: 0.02,
+        fit_mode: .Full8Dof,
+        analysis_mask: bloodstone_analysis.AnalysisMask.default(),
+    }
+}
+
+pub fn SweepPlan.tilt_rocking_default() -> SweepPlan {
+    SweepPlan {
+        name: "Tilt Rocking +-2 deg",
+        axis: .Tilt,
+        range: .SymmetricDelta { delta_deg: 2.0, step_deg: 0.5 },
+        frame_exposure_s: 1.0,
+        total_exposure_s: 2.0,
+        threshold_kev: 3.0,
+        settle_time_s: 0.5,
+        position_tolerance_deg: 0.02,
+        fit_mode: .Full8Dof,
+        analysis_mask: bloodstone_analysis.AnalysisMask.default(),
+    }
+}
+
+pub fn SweepPlan.points_deg(plan: SweepPlan) -> Result<std.Vec<f64>, str> {
+    match plan.range {
+        .StartEnd { start_deg, end_deg, step_deg } => {
+            if !std.f64.is_finite(start_deg) || !std.f64.is_finite(end_deg) || !std.f64.is_finite(step_deg) {
+                return .Err("Sweep bounds and step must be finite.")
+            }
+            if step_deg <= 0.0 {
+                return .Err("Step size must be greater than zero.")
+            }
+            let span = std.f64.abs(end_deg - start_deg)
+            let count_f = span / step_deg
+            if std.f64.abs(count_f - std.f64.round(count_f)) > 1.0e-6 {
+                return .Err("Step size must evenly divide the start-to-end range.")
+            }
+            let n = std.f64.round(count_f).to_u64() + 1u64
+            let dir = if end_deg >= start_deg { 1.0 } else { -1.0 }
+            let out = std.Vec.with_capacity<f64>(n)
+            for i in 0..n {
+                out.push(start_deg + dir * i.to_f64() * step_deg)
+            }
+            .Ok(out)
+        }
+        .SymmetricDelta { delta_deg, step_deg } => {
+            if !std.f64.is_finite(delta_deg) || !std.f64.is_finite(step_deg) {
+                return .Err("Delta and step must be finite.")
+            }
+            if delta_deg < 0.0 {
+                return .Err("Delta must be non-negative.")
+            }
+            if delta_deg == 0.0 {
+                let out = std.Vec.with_capacity<f64>(1u64)
+                out.push(0.0)
+                return .Ok(out)
+            }
+            if step_deg <= 0.0 {
+                return .Err("Step size must be greater than zero.")
+            }
+            let count_f = (2.0 * delta_deg) / step_deg
+            if std.f64.abs(count_f - std.f64.round(count_f)) > 1.0e-6 {
+                return .Err("Step size must evenly divide 2 * delta.")
+            }
+            let n = std.f64.round(count_f).to_u64() + 1u64
+            let out = std.Vec.with_capacity<f64>(n)
+            for i in 0..n {
+                out.push(-delta_deg + i.to_f64() * step_deg)
+            }
+            .Ok(out)
+        }
+        .ExplicitAngles(angles) => {
+            if angles.len() == 0u64 {
+                return .Err("Explicit angle list cannot be empty.")
+            }
+            for i in 0..angles.len() {
+                if !std.f64.is_finite(angles[i]) {
+                    return .Err("Explicit angles must be finite.")
+                }
+            }
+            .Ok(angles.clone())
+        }
+    }
+}
+
+pub fn SweepPlan.estimated_duration_s(plan: SweepPlan) -> f64 {
+    let n = match plan.points_deg() {
+        .Ok(v) => v.len().to_f64()
+        .Err(_) => 0.0
+    }
+    n * (bloodstone_core.max_f64(plan.total_exposure_s, plan.frame_exposure_s) + bloodstone_core.max_f64(plan.settle_time_s, 0.0) + 0.5)
+}

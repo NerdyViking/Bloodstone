@@ -1,0 +1,1372 @@
+namespace bloodstone_ui
+
+@derive(Copy, Eq)
+pub enum AppScreen {
+    PlateSetup
+    Workspace
+}
+
+@derive(Copy, Eq)
+pub enum SideTab {
+    Live
+    Sweep
+    Plate
+    Analyze
+    Model
+}
+
+pub fn SideTab.index(t: SideTab) -> u64 {
+    match t {
+        .Live => 0u64
+        .Sweep => 1u64
+        .Plate => 2u64
+        .Analyze => 3u64
+        .Model => 4u64
+    }
+}
+
+pub fn SideTab.from_index(i: u64) -> SideTab {
+    if i == 0u64 { .Live }
+    else if i == 1u64 { .Sweep }
+    else if i == 2u64 { .Plate }
+    else if i == 3u64 { .Analyze }
+    else { .Model }
+}
+
+@derive(Copy, Eq)
+pub enum ViewportTool {
+    Inspect
+    DrawRoi
+    DrawMask
+    PruneSpot
+}
+
+@derive(Copy, Eq)
+pub struct OverlayFlags {
+    pub show_model: bool
+    pub show_detected: bool
+    pub show_roi: bool
+    pub show_quiver: bool
+    pub show_zones: bool
+    pub show_beam: bool
+}
+
+pub fn OverlayFlags.default() -> OverlayFlags {
+    OverlayFlags {
+        show_model: true,
+        show_detected: true,
+        show_roi: true,
+        show_quiver: true,
+        show_zones: false,
+        show_beam: true,
+    }
+}
+
+pub enum AppMsg {
+    // Navigation
+    SetScreen(AppScreen)
+    SelectTab(u64)
+    ToggleHardwareModal
+    ToggleBrowserDrawer
+    ToggleFileDialog
+
+    // Plate setup & slot management
+    ResizePlate(u64, u64)
+    SelectSlot(u64, u64)
+    AssignPresetToSelected(str, i32, i32, i32)
+    ClearSelectedSlot
+    ToggleSelectedCalibRef
+    LoadDemoPlate
+    SwitchCustomSingle
+    EnterStudio
+
+    // Live acquisition & stage jog
+    SnapExposure
+    ToggleLiveIntegrate
+    LiveTick
+    ClearAccumulation
+    AdjustExposure(f64)
+    AdjustThreshold(f64)
+    JogAxis(bloodstone_hardware.Axis, f64)
+    HomeAxis(bloodstone_hardware.Axis)
+    ZeroAxisHere(bloodstone_hardware.Axis)
+    MoveToSelectedSlot
+    MoveToCenter
+    StopAllMotion
+
+    // Sweep & batch automation
+    SelectSweepPreset(u64)
+    RunSingleSweep
+    RunCalibRefSweep
+    RunBatchSelected
+    CalibrateFiducials
+    ClearSelectedSlotResult
+
+    // Analyze / Model / Manual alignment
+    DetectSpotsNow
+    AutoFitNow
+    ToggleManualOverlay
+    NudgeManualAz(f64)
+    NudgeManualMiscut(f64)
+    NudgeManualMiscutAz(f64)
+    NudgeDistance(f64)
+    FitFromManualGuess
+    SetModelCrystal(str)
+    SetModelSurface(i32, i32, i32)
+    SelectFrameIndex(u64)
+
+    // Viewport display & tools
+    SetColormap(Colormap)
+    ToggleScale
+    AutoContrast
+    ZoomIn
+    ZoomOut
+    ResetView
+    SetTool(ViewportTool)
+    ToggleOverlay(u64)
+    ClearMask
+    ClearPrunedSpots
+    PointerDown(f32, f32)
+    PointerMove(f32, f32)
+    PointerUp(f32, f32)
+    PointerLeave
+
+    // Hardware config panel
+    SetRigMode(bool)
+    TestPilatusPing
+    RefreshSerialPorts
+    SelectSerialPort(str)
+    ToggleXHomeGuard
+    SaveRigConfig
+
+    // Workspace data browser
+    RefreshWorkspace
+    OpenWorkspaceEntry(u64)
+    NavigateWorkspaceUp
+    SaveCurrentFrameTiff
+    ExportBatchCsv
+}
+
+pub struct AppState {
+    // Screen & chrome
+    pub screen: AppScreen
+    pub tab: SideTab
+    pub show_hardware_modal: bool
+    pub show_browser: bool
+    pub show_file_dialog: bool
+    pub status_line: str
+    pub status_is_err: bool
+
+    // Plate & automation
+    pub plate: bloodstone_automation.SamplePlate
+    pub selected_coord: bloodstone_automation.SlotCoord
+    pub sweep_plan: bloodstone_automation.SweepPlan
+    pub sweep_preset_idx: u64
+    pub batch_results: std.Vec<bloodstone_automation.SweepRunResult>
+    pub rig_calibrated: bool
+
+    // Virtual digital twin & live rig config
+    pub vrig: bloodstone_hardware.VirtualBeamline
+    pub rig_config: bloodstone_hardware.RigConfig
+    pub live_mode: bool
+    pub pilatus_status: str
+    pub serial_ports: std.Vec<str>
+    pub current_pose: bloodstone_hardware.StagePose
+
+    // Live acquisition & frame buffer
+    pub exposure_s: f64
+    pub threshold_kev: f64
+    pub live_integrating: bool
+    pub accumulator: bloodstone_automation.FrameAccumulator
+    pub loaded_frames: std.Vec<bloodstone_storage.LoadedFrame>
+    pub active_frame_idx: u64
+    pub det_w: u32
+    pub det_h: u32
+    pub counts: std.Vec<i32>
+    pub rgba: std.Vec<u8>
+    pub image_id: ui.ImageId
+    pub texture_dirty: bool
+
+    // Display & viewport interaction
+    pub cmap: Colormap
+    pub scale: IntensityScale
+    pub vmin: f32
+    pub vmax: f32
+    pub zoom: f32
+    pub pan_x: f32
+    pub pan_y: f32
+    pub tool: ViewportTool
+    pub overlays: OverlayFlags
+    pub hover_valid: bool
+    pub hover_x: f32
+    pub hover_y: f32
+    pub hover_val: i32
+    pub drag_active: bool
+    pub drag_start_x: f32
+    pub drag_start_y: f32
+    pub drag_cur_x: f32
+    pub drag_cur_y: f32
+
+    // Physics / Analysis / Model state
+    pub crystal: bloodstone_core.Crystal
+    pub orientation: bloodstone_core.SampleOrientation
+    pub detector: bloodstone_core.DetectorGeometry
+    pub proj_cfg: bloodstone_core.ProjectionConfig
+    pub finder_cfg: bloodstone_analysis.SpotFinderConfig
+    pub analysis_mask: bloodstone_analysis.AnalysisMask
+    pub detected_spots: std.Vec<bloodstone_analysis.DetectedSpot>
+    pub pruned_flags: std.Vec<bool>
+    pub projected_spots: std.Vec<bloodstone_core.ProjectedSpot>
+    pub active_matches: std.Vec<bloodstone_analysis.SpotMatch>
+    pub last_fit: Option<bloodstone_analysis.GlobalFitResult>
+    pub manual_overlay: bool
+
+    // Workspace data browser
+    pub workspace_dir: str
+    pub workspace_entries: std.Vec<bloodstone_storage.WorkspaceEntry>
+}
+
+pub fn recompute_model_and_matches(mut s: AppState) {
+    s.projected_spots = bloodstone_core.project_laue_pattern(s.crystal, s.orientation, s.detector, s.proj_cfg)
+    let active_dets = active_unpruned_spots(s)
+    if active_dets.len() > 0u64 && s.projected_spots.len() > 0u64 {
+        s.active_matches = bloodstone_analysis.match_spots(active_dets.view_of(), s.projected_spots.view_of(), 8.0)
+    } else {
+        s.active_matches = std.Vec.new<bloodstone_analysis.SpotMatch>()
+    }
+}
+
+pub fn active_unpruned_spots(s: AppState) -> std.Vec<bloodstone_analysis.DetectedSpot> {
+    let out = std.Vec.with_capacity<bloodstone_analysis.DetectedSpot>(s.detected_spots.len())
+    let dv = s.detected_spots.view_of()
+    for i in 0..dv.len() {
+        let pruned = i < s.pruned_flags.len() && s.pruned_flags[i]
+        if !pruned {
+            out.push(dv[i])
+        }
+    }
+    out
+}
+
+pub fn refresh_heatmap(mut s: AppState, auto_bounds: bool) {
+    if auto_bounds {
+        let b = auto_contrast_bounds_i32(s.counts.view_of(), s.det_w, s.det_h, s.analysis_mask)
+        s.vmin = b.0
+        s.vmax = b.1
+    }
+    render_counts_rgba(
+        s.counts.view_of(),
+        s.det_w.to_u64(),
+        s.det_h.to_u64(),
+        s.cmap,
+        s.scale,
+        s.vmin,
+        s.vmax,
+        mut s.rgba,
+    )
+    s.texture_dirty = true
+}
+
+pub fn detect_spots_on_current(mut s: AppState) {
+    let bc = bloodstone_analysis.estimate_beam_center_masked(s.det_w, s.det_h, s.counts.view_of(), s.analysis_mask)
+    s.detector = bloodstone_core.DetectorGeometry { beam_center_x_px: bc.0, beam_center_y_px: bc.1, ..s.detector }
+    let spots = bloodstone_analysis.find_spots_masked(s.det_w, s.det_h, s.counts.view_of(), bc.0, bc.1, s.finder_cfg, s.analysis_mask).0
+    let flags = std.Vec.with_capacity<bool>(spots.len())
+    for _ in 0..spots.len() { flags.push(false) }
+    s.detected_spots = spots
+    s.pruned_flags = flags
+    recompute_model_and_matches(mut s)
+}
+
+pub fn sync_crystal_from_selected_slot(mut s: AppState) {
+    match s.plate.find_slot_index(s.selected_coord) {
+        .Some(idx) => {
+            let slot = s.plate.slots.view_of()[idx].clone()
+            match slot.crystal {
+                .Some(c) => {
+                    s.crystal = c
+                    s.orientation = bloodstone_core.SampleOrientation {
+                        azimuth_rad: bloodstone_core.deg_to_rad(slot.initial_azimuth_deg),
+                        ..bloodstone_core.SampleOrientation.nominal(slot.surface_hkl)
+                    }
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+}
+
+pub fn new_app_state() -> AppState {
+    let vrig = bloodstone_hardware.VirtualBeamline.demo_rig(0.0)
+    let plate = bloodstone_automation.SamplePlate.demo_plate()
+    let pose = vrig.pose
+    let frame = match vrig.acquire_frame(2.0) {
+        .Ok(f) => f
+        .Err(_) => bloodstone_hardware.AcquiredFrame {
+            width: 487u32, height: 195u32,
+            counts: std.Vec.new<i32>(),
+            exposure_s: 2.0, threshold_kev: 3.0,
+        }
+    }
+
+    let crystal = bloodstone_core.Crystal.diamond()
+    let orient = bloodstone_core.SampleOrientation {
+        azimuth_rad: bloodstone_core.deg_to_rad(20.0),
+        miscut_rad: bloodstone_core.deg_to_rad(0.42),
+        miscut_azimuth_rad: bloodstone_core.deg_to_rad(135.0),
+        ..bloodstone_core.SampleOrientation.nominal(bloodstone_core.Hkl.new(1i32, 0i32, 0i32))
+    }
+    let det = bloodstone_core.DetectorGeometry.pilatus_100k(12.45)
+
+    let state = AppState {
+        screen: .Workspace,
+        tab: .Live,
+        show_hardware_modal: false,
+        show_browser: false,
+        show_file_dialog: false,
+        status_line: "Ready · Virtual PPPL Rig active (Slot A1 · SCD-01 · Diamond 100)",
+        status_is_err: false,
+
+        plate: plate,
+        selected_coord: bloodstone_automation.SlotCoord { row: 0u64, col: 0u64 },
+        sweep_plan: bloodstone_automation.SweepPlan.azimuth_4pt_calib(),
+        sweep_preset_idx: 0u64,
+        batch_results: std.Vec.new<bloodstone_automation.SweepRunResult>(),
+        rig_calibrated: false,
+
+        vrig: vrig,
+        rig_config: bloodstone_hardware.RigConfig.default(),
+        live_mode: false,
+        pilatus_status: "Simulated Pilatus 100K (487x195) · Ready",
+        serial_ports: std.Vec.new<str>(),
+        current_pose: pose,
+
+        exposure_s: 2.0,
+        threshold_kev: 3.0,
+        live_integrating: false,
+        accumulator: bloodstone_automation.FrameAccumulator.new(487u32, 195u32, 3.0),
+        loaded_frames: std.Vec.new<bloodstone_storage.LoadedFrame>(),
+        active_frame_idx: 0u64,
+        det_w: frame.width,
+        det_h: frame.height,
+        counts: frame.counts,
+        rgba: std.Vec.with_capacity<u8>(487u64 * 195u64 * 4u64),
+        image_id: ui.ImageId.none(),
+        texture_dirty: true,
+
+        cmap: .Magma,
+        scale: .Log10,
+        vmin: 2.0f32,
+        vmax: 2500.0f32,
+        zoom: 1.0f32,
+        pan_x: 0.0f32,
+        pan_y: 0.0f32,
+        tool: .Inspect,
+        overlays: OverlayFlags.default(),
+        hover_valid: false,
+        hover_x: 0.0f32,
+        hover_y: 0.0f32,
+        hover_val: 0i32,
+        drag_active: false,
+        drag_start_x: 0.0f32,
+        drag_start_y: 0.0f32,
+        drag_cur_x: 0.0f32,
+        drag_cur_y: 0.0f32,
+
+        crystal: crystal,
+        orientation: orient,
+        detector: det,
+        proj_cfg: bloodstone_core.ProjectionConfig.default(),
+        finder_cfg: bloodstone_analysis.SpotFinderConfig.default(),
+        analysis_mask: bloodstone_analysis.AnalysisMask.default(),
+        detected_spots: std.Vec.new<bloodstone_analysis.DetectedSpot>(),
+        pruned_flags: std.Vec.new<bool>(),
+        projected_spots: std.Vec.new<bloodstone_core.ProjectedSpot>(),
+        active_matches: std.Vec.new<bloodstone_analysis.SpotMatch>(),
+        last_fit: .None,
+        manual_overlay: false,
+
+        workspace_dir: ".",
+        workspace_entries: std.Vec.new<bloodstone_storage.WorkspaceEntry>(),
+    }
+
+    refresh_heatmap(mut state, true)
+    detect_spots_on_current(mut state)
+    state
+}
+
+priv fn do_snap(mut s: AppState) {
+    match s.vrig.acquire_frame(s.exposure_s) {
+        .Ok(fr) => {
+            s.det_w = fr.width
+            s.det_h = fr.height
+            s.counts = fr.counts
+            s.current_pose = s.vrig.pose
+            refresh_heatmap(mut s, true)
+            detect_spots_on_current(mut s)
+            s.status_line = "Snapped ${fmt_fixed(s.exposure_s, 1u64)} s · ${s.detected_spots.len()} spots · bc=(${fmt_fixed(s.detector.beam_center_x_px, 1u64)}, ${fmt_fixed(s.detector.beam_center_y_px, 1u64)})"
+            s.status_is_err = false
+        }
+        .Err(err) => {
+            s.status_line = err.describe()
+            s.status_is_err = true
+        }
+    }
+}
+
+priv fn run_sweep_for_coords(mut s: AppState, coords: [bloodstone_automation.SlotCoord]) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let rig = bloodstone_hardware.ActiveRig.Simulated(s.vrig.clone())
+    let results = bloodstone_automation.execute_batch(
+        mut rig,
+        s.plate,
+        coords,
+        s.sweep_plan,
+        s.detector,
+        s.proj_cfg,
+        s.finder_cfg,
+        || -> bool { false },
+        |_ev: bloodstone_automation.RunEvent| -> () {},
+    )
+    // Sync virtual rig pose back
+    match move rig {
+        .Simulated(vr) => {
+            s.vrig = vr
+            s.current_pose = s.vrig.pose
+        }
+        .Live(l) => bloodstone_hardware.LiveBeamline.close(move l)
+    }
+
+    let ok_count = 0u64
+    let rv = results.view_of()
+    for i in 0..rv.len() {
+        let r = rv[i]
+        match r.slot_id {
+            .Some(sid) => {
+                // Find matching slot by ID and update status & fit record
+                for si in 0..s.plate.slots.len() {
+                    if s.plate.slots[si].coord.id() == sid {
+                        match r.fit {
+                            .Some(fit) => {
+                                s.plate.slots[si].last_fit = .Some(bloodstone_automation.SampleFitRecord.from_fit(fit))
+                                s.plate.slots[si].status = if s.plate.slots[si].is_calibration_ref { .Calibrated } else { .Measured }
+                                if s.plate.slots[si].is_calibration_ref {
+                                    s.detector = fit.detector
+                                    s.rig_calibrated = true
+                                }
+                                s.orientation = fit.orientation
+                                s.detector = fit.detector
+                                s.last_fit = .Some(fit.clone())
+                                if fit.per_frame_matches.len() > 0u64 {
+                                    s.active_matches = fit.per_frame_matches.view_of()[0u64].clone()
+                                }
+                                ok_count = ok_count + 1u64
+                            }
+                            .None => {
+                                s.plate.slots[si].status = .Failed
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+            .None => ()
+        }
+        match r.last_frame {
+            .Some(fr) => {
+                s.det_w = fr.width
+                s.det_h = fr.height
+                s.counts = fr.counts.clone()
+                s.detected_spots = r.last_detected.clone()
+                let flags = std.Vec.with_capacity<bool>(s.detected_spots.len())
+                for _ in 0..s.detected_spots.len() { flags.push(false) }
+                s.pruned_flags = flags
+            }
+            .None => ()
+        }
+    }
+
+    s.batch_results = results
+    refresh_heatmap(mut s, true)
+    s.projected_spots = bloodstone_core.project_laue_pattern(s.crystal, s.orientation, s.detector, s.proj_cfg)
+    match s.last_fit {
+        .Some(fit) => {
+            s.status_line = "Fit OK ($ok_count/${coords.len()}): miscut=${fmt_fixed(fit.miscut_deg.value, 3u64)} ± ${fmt_fixed(fit.miscut_deg.sigma, 3u64)} deg · az=${fmt_fixed(fit.azimuth_deg.value, 2u64)} deg · RMS=${fmt_fixed(fit.rms_residual_px, 2u64)} px (${fit.total_matches} matches)"
+            s.status_is_err = false
+        }
+        .None => {
+            s.status_line = "Sweep finished ($ok_count/${coords.len()} fitted)"
+            s.status_is_err = ok_count == 0u64
+        }
+    }
+}
+
+priv fn run_single_frame_fit(mut s: AppState, mode: bloodstone_analysis.FitInitMode) {
+    let active_dets = active_unpruned_spots(s)
+    if active_dets.len() < 4u64 {
+        s.status_line = "Need at least 4 unpruned detected spots to fit"
+        s.status_is_err = true
+        return
+    }
+    let inputs = std.Vec.with_capacity<bloodstone_analysis.SweepFrameInput>(1u64)
+    inputs.push(bloodstone_analysis.SweepFrameInput {
+        detected: active_dets,
+        stage_az_rad: bloodstone_core.deg_to_rad(s.current_pose.az_deg),
+        stage_tip_rad: bloodstone_core.deg_to_rad(s.current_pose.tip_deg),
+        stage_tilt_rad: bloodstone_core.deg_to_rad(s.current_pose.tilt_deg),
+    })
+    let mask = if s.rig_calibrated {
+        bloodstone_analysis.FitMask.single_shot_calibrated()
+    } else {
+        bloodstone_analysis.FitMask.single_shot_with_distance()
+    }
+    match bloodstone_analysis.fit_sweep_with_init(s.crystal, s.orientation, s.detector, s.proj_cfg, inputs.view_of(), mask, mode) {
+        .Ok(fit) => {
+            s.detector = fit.detector
+            s.orientation = fit.orientation
+            s.projected_spots = bloodstone_core.project_laue_pattern(s.crystal, s.orientation, s.detector, s.proj_cfg)
+            if fit.per_frame_matches.len() > 0u64 {
+                s.active_matches = fit.per_frame_matches.view_of()[0u64].clone()
+            }
+            s.last_fit = .Some(fit.clone())
+            s.status_line = "Single-frame fit: miscut=${fmt_fixed(fit.miscut_deg.value, 3u64)} ± ${fmt_fixed(fit.miscut_deg.sigma, 3u64)} deg · D=${fmt_fixed(fit.distance_mm.value, 3u64)} mm · RMS=${fmt_fixed(fit.rms_residual_px, 2u64)} px (${fit.total_matches} matches)"
+            s.status_is_err = false
+        }
+        .Err(_) => {
+            s.status_line = "Fit failed: insufficient matched spots (try nudging manual overlay or checking HKL/D)"
+            s.status_is_err = true
+        }
+    }
+}
+
+pub fn handle_msg(mut s: AppState, move msg: AppMsg, mut _cmds: ui.Cmds<AppMsg>) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    match move msg {
+        .SetScreen(sc) => { s.screen = sc }
+        .SelectTab(idx) => { s.tab = SideTab.from_index(idx) }
+        .ToggleHardwareModal => {
+            s.show_hardware_modal = !s.show_hardware_modal
+            if s.show_hardware_modal {
+                s.serial_ports = bloodstone_hardware.list_serial_ports()
+            }
+        }
+        .ToggleBrowserDrawer => {
+            s.show_browser = !s.show_browser
+            if s.show_browser {
+                match bloodstone_storage.scan_workspace_dir(s.workspace_dir) {
+                    .Ok(es) => s.workspace_entries = es
+                    .Err(_) => ()
+                }
+            }
+        }
+        .ToggleFileDialog => {
+            s.show_file_dialog = !s.show_file_dialog
+            if s.show_file_dialog {
+                match bloodstone_storage.scan_workspace_dir(s.workspace_dir) {
+                    .Ok(es) => s.workspace_entries = es
+                    .Err(_) => ()
+                }
+            }
+        }
+
+        // Plate setup
+        .ResizePlate(r, c) => {
+            s.plate.resize_grid(r, c)
+            s.selected_coord = bloodstone_automation.SlotCoord { row: 0u64, col: 0u64 }
+            s.status_line = "Resized plate grid to ${s.plate.rows}x${s.plate.cols}"
+            s.status_is_err = false
+        }
+        .SelectSlot(row, col) => {
+            s.selected_coord = bloodstone_automation.SlotCoord { row: row, col: col }
+            sync_crystal_from_selected_slot(mut s)
+            recompute_model_and_matches(mut s)
+        }
+        .AssignPresetToSelected(mat, h, k, l) => {
+            match s.plate.find_slot_index(s.selected_coord) {
+                .Some(idx) => {
+                    let xtal = match bloodstone_core.Crystal.by_name(mat) {
+                        .Some(c) => c
+                        .None => bloodstone_core.Crystal.diamond()
+                    }
+                    let id = s.plate.slots[idx].coord.id()
+                    s.plate.slots[idx].sample_id = if s.plate.slots[idx].sample_id.len() == 0u64 { "SMP-$id" } else { s.plate.slots[idx].sample_id.clone() }
+                    s.plate.slots[idx].material_name = xtal.name.clone()
+                    s.plate.slots[idx].crystal = .Some(xtal)
+                    s.plate.slots[idx].surface_hkl = bloodstone_core.Hkl.new(h, k, l)
+                    s.plate.slots[idx].status = .Loaded
+                    sync_crystal_from_selected_slot(mut s)
+                    recompute_model_and_matches(mut s)
+                    s.status_line = "Assigned $mat ($h $k $l) to slot $id"
+                    s.status_is_err = false
+                }
+                .None => ()
+            }
+        }
+        .ClearSelectedSlot => {
+            match s.plate.find_slot_index(s.selected_coord) {
+                .Some(idx) => {
+                    s.plate.slots[idx].crystal = .None
+                    s.plate.slots[idx].material_name = ""
+                    s.plate.slots[idx].sample_id = ""
+                    s.plate.slots[idx].is_calibration_ref = false
+                    s.plate.slots[idx].status = .Empty
+                    s.plate.slots[idx].last_fit = .None
+                }
+                .None => ()
+            }
+        }
+        .ToggleSelectedCalibRef => {
+            let cur = match s.plate.calibration_ref_coord() {
+                .Some(c) => c == s.selected_coord
+                .None => false
+            }
+            if cur {
+                s.plate.set_calibration_ref(.None)
+                s.status_line = "Cleared calibration reference slot"
+            } else {
+                s.plate.set_calibration_ref(.Some(s.selected_coord))
+                s.status_line = "Designated ${s.selected_coord.id()} as zero-miscut REF calibration wafer"
+            }
+            s.status_is_err = false
+        }
+        .LoadDemoPlate => {
+            s.plate = bloodstone_automation.SamplePlate.demo_plate()
+            s.vrig = bloodstone_hardware.VirtualBeamline.demo_rig(0.0)
+            s.selected_coord = bloodstone_automation.SlotCoord { row: 0u64, col: 0u64 }
+            sync_crystal_from_selected_slot(mut s)
+            do_snap(mut s)
+        }
+        .SwitchCustomSingle => {
+            s.plate = bloodstone_automation.SamplePlate.new_custom_single("CUSTOM-1", "Diamond", bloodstone_core.Crystal.diamond(), bloodstone_core.Hkl.new(1i32, 1i32, 3i32))
+            s.selected_coord = bloodstone_automation.SlotCoord { row: 0u64, col: 0u64 }
+            sync_crystal_from_selected_slot(mut s)
+            s.screen = .Workspace
+            s.status_line = "Switched to Custom Single-Sample Mount (manual XY)"
+            s.status_is_err = false
+        }
+        .EnterStudio => {
+            s.screen = .Workspace
+            sync_crystal_from_selected_slot(mut s)
+            recompute_model_and_matches(mut s)
+            s.status_line = "Plate saved (${s.plate.loaded_count()} samples loaded)"
+            s.status_is_err = false
+        }
+
+        // Live acquisition & motion
+        .SnapExposure => {
+            s.live_integrating = false
+            do_snap(mut s)
+        }
+        .ToggleLiveIntegrate => {
+            s.live_integrating = !s.live_integrating
+            if s.live_integrating {
+                s.accumulator = bloodstone_automation.FrameAccumulator.new(s.det_w, s.det_h, s.threshold_kev)
+                s.status_line = "Live integration started (accumulating frames…)"
+                s.status_is_err = false
+            } else {
+                s.status_line = "Live integration paused (${s.accumulator.n_frames} frames · ${fmt_fixed(s.accumulator.total_exposure_s, 1u64)} s)"
+            }
+        }
+        .LiveTick => {
+            if s.live_integrating {
+                match s.vrig.acquire_frame(0.5) {
+                    .Ok(sub) => {
+                        s.accumulator.add_frame(sub)
+                        let snap = s.accumulator.snapshot()
+                        s.det_w = snap.width
+                        s.det_h = snap.height
+                        s.counts = snap.counts
+                        refresh_heatmap(mut s, true)
+                        detect_spots_on_current(mut s)
+                        s.status_line = "Integrating · ${s.accumulator.n_frames} frames (${fmt_fixed(s.accumulator.total_exposure_s, 1u64)} s) · ${s.detected_spots.len()} spots"
+                    }
+                    .Err(_) => { s.live_integrating = false }
+                }
+            }
+        }
+        .ClearAccumulation => {
+            s.live_integrating = false
+            s.accumulator = bloodstone_automation.FrameAccumulator.new(s.det_w, s.det_h, s.threshold_kev)
+            s.status_line = "Cleared frame accumulator"
+        }
+        .AdjustExposure(delta) => {
+            s.exposure_s = bloodstone_core.clamp_f64(s.exposure_s + delta, 0.1, 300.0)
+        }
+        .AdjustThreshold(delta) => {
+            s.threshold_kev = bloodstone_core.clamp_f64(s.threshold_kev + delta, 2.0, 20.0)
+            let _ = s.vrig.set_threshold_kev(s.threshold_kev)
+        }
+        .JogAxis(axis, delta) => {
+            match s.vrig.move_relative(axis, delta) {
+                .Ok(_) => {
+                    s.current_pose = s.vrig.pose
+                    do_snap(mut s)
+                }
+                .Err(err) => {
+                    s.status_line = err.describe()
+                    s.status_is_err = true
+                }
+            }
+        }
+        .HomeAxis(axis) => {
+            let idx = axis.index()
+            if idx < s.rig_config.zaber_home_enabled.len() && !s.rig_config.zaber_home_enabled[idx] {
+                s.status_line = "Blocked: Auto-homing disabled on ${axis.label()} (broken limit switch guard). Use Zero ${axis.label()} Here."
+                s.status_is_err = true
+            } else {
+                let _ = s.vrig.home_axis(axis)
+                s.current_pose = s.vrig.pose
+                s.status_line = "Homed axis ${axis.label()} to 0"
+                s.status_is_err = false
+            }
+        }
+        .ZeroAxisHere(axis) => {
+            let _ = s.vrig.set_position_zero(axis)
+            s.current_pose = s.vrig.pose
+            s.status_line = "Zeroed axis ${axis.label()} at current position (set pos 0)"
+            s.status_is_err = false
+        }
+        .MoveToSelectedSlot => {
+            let txy = s.plate.stage_xy_for(s.selected_coord)
+            let _ = s.vrig.move_absolute(.X, txy.0)
+            let _ = s.vrig.move_absolute(.Y, txy.1)
+            s.current_pose = s.vrig.pose
+            sync_crystal_from_selected_slot(mut s)
+            do_snap(mut s)
+            s.status_line = "Moved to slot ${s.selected_coord.id()} (${fmt_fixed(txy.0, 2u64)}, ${fmt_fixed(txy.1, 2u64)} mm)"
+            s.status_is_err = false
+        }
+        .MoveToCenter => {
+            let cp = s.rig_config.center_pose
+            let _ = s.vrig.move_absolute(.X, cp.x_mm)
+            let _ = s.vrig.move_absolute(.Y, cp.y_mm)
+            let _ = s.vrig.move_absolute(.Az, cp.az_deg)
+            let _ = s.vrig.move_absolute(.Tip, cp.tip_deg)
+            let _ = s.vrig.move_absolute(.Tilt, cp.tilt_deg)
+            s.current_pose = s.vrig.pose
+            s.status_line = "Moved all 5 axes to PPPL center pose"
+            s.status_is_err = false
+        }
+        .StopAllMotion => {
+            s.live_integrating = false
+            let _ = s.vrig.stop_all()
+            s.status_line = "Emergency STOP sent to all stages"
+            s.status_is_err = false
+        }
+
+        // Sweep & batch
+        .SelectSweepPreset(idx) => {
+            s.sweep_preset_idx = idx
+            s.sweep_plan = if idx == 0u64 {
+                bloodstone_automation.SweepPlan.azimuth_4pt_calib()
+            } else if idx == 1u64 {
+                bloodstone_automation.SweepPlan.tip_rocking_default()
+            } else if idx == 2u64 {
+                bloodstone_automation.SweepPlan.tilt_rocking_default()
+            } else {
+                bloodstone_automation.SweepPlan.quick_snap()
+            }
+        }
+        .RunSingleSweep => {
+            sync_crystal_from_selected_slot(mut s)
+            let coords = [s.selected_coord]
+            run_sweep_for_coords(mut s, coords)
+        }
+        .RunCalibRefSweep => {
+            match s.plate.calibration_ref_coord() {
+                .Some(rc) => {
+                    s.selected_coord = rc
+                    sync_crystal_from_selected_slot(mut s)
+                    let coords = [rc]
+                    run_sweep_for_coords(mut s, coords)
+                }
+                .None => {
+                    s.status_line = "No REF calibration wafer designated on plate"
+                    s.status_is_err = true
+                }
+            }
+        }
+        .RunBatchSelected => {
+            let coords = std.Vec.new<bloodstone_automation.SlotCoord>()
+            for slot in s.plate.slots {
+                match slot.crystal {
+                    .Some(_) => coords.push(slot.coord)
+                    .None => ()
+                }
+            }
+            if coords.len() == 0u64 {
+                s.status_line = "No loaded samples on plate to measure"
+                s.status_is_err = true
+            } else {
+                run_sweep_for_coords(mut s, coords.view_of())
+            }
+        }
+        .CalibrateFiducials => {
+            let p0 = s.vrig.plate.slot_true_stage_xy(0u64, 0u64)
+            let p1 = s.vrig.plate.slot_true_stage_xy(0u64, s.plate.cols - 1u64)
+            let p2 = s.vrig.plate.slot_true_stage_xy(s.plate.rows - 1u64, 0u64)
+            let fids = [
+                bloodstone_automation.FiducialPoint { coord: bloodstone_automation.SlotCoord { row: 0u64, col: 0u64 }, measured_x_mm: p0.0, measured_y_mm: p0.1 },
+                bloodstone_automation.FiducialPoint { coord: bloodstone_automation.SlotCoord { row: 0u64, col: s.plate.cols - 1u64 }, measured_x_mm: p1.0, measured_y_mm: p1.1 },
+                bloodstone_automation.FiducialPoint { coord: bloodstone_automation.SlotCoord { row: s.plate.rows - 1u64, col: 0u64 }, measured_x_mm: p2.0, measured_y_mm: p2.1 },
+            ]
+            match bloodstone_automation.FiducialCalibration.fit(s.plate.pitch_x_mm, s.plate.pitch_y_mm, fids) {
+                .Ok(cal) => {
+                    s.plate.calibration = cal
+                    let skew_d = bloodstone_core.rad_to_deg(cal.skew_rad)
+                    s.status_line = "Fiducials calibrated: skew=${fmt_signed(skew_d, 2u64)} deg · origin=(${fmt_fixed(cal.origin_x_mm, 2u64)}, ${fmt_fixed(cal.origin_y_mm, 2u64)}) mm"
+                    s.status_is_err = false
+                }
+                .Err(e) => {
+                    s.status_line = e
+                    s.status_is_err = true
+                }
+            }
+        }
+        .ClearSelectedSlotResult => {
+            s.plate.clear_slot_measurement(s.selected_coord)
+            s.last_fit = .None
+            s.active_matches = std.Vec.new<bloodstone_analysis.SpotMatch>()
+            s.status_line = "Cleared measurement on slot ${s.selected_coord.id()}"
+            s.status_is_err = false
+        }
+
+        // Analyze / Model
+        .DetectSpotsNow => {
+            detect_spots_on_current(mut s)
+            s.status_line = "Detected ${s.detected_spots.len()} spots (${s.active_matches.len()} matched)"
+            s.status_is_err = false
+        }
+        .AutoFitNow => {
+            if s.loaded_frames.len() > 1u64 {
+                // Multi-frame loaded scan fit!
+                let inputs = std.Vec.with_capacity<bloodstone_analysis.SweepFrameInput>(s.loaded_frames.len())
+                let fv = s.loaded_frames.view_of()
+                let est_cx = s.detector.beam_center_x_px
+                let est_cy = s.detector.beam_center_y_px
+                for i in 0..fv.len() {
+                    let lf = fv[i]
+                    let bc = bloodstone_analysis.estimate_beam_center_masked(lf.frame.width, lf.frame.height, lf.frame.counts.view_of(), s.analysis_mask)
+                    if i == fv.len() / 2u64 { est_cx = bc.0; est_cy = bc.1 }
+                    let sp = bloodstone_analysis.find_spots_masked(lf.frame.width, lf.frame.height, lf.frame.counts.view_of(), bc.0, bc.1, s.finder_cfg, s.analysis_mask).0
+                    inputs.push(bloodstone_analysis.SweepFrameInput {
+                        detected: sp,
+                        stage_az_rad: bloodstone_core.deg_to_rad(lf.pose.az_deg),
+                        stage_tip_rad: 0.0,
+                        stage_tilt_rad: 0.0,
+                    })
+                }
+                let init_det = bloodstone_core.DetectorGeometry { beam_center_x_px: est_cx, beam_center_y_px: est_cy, ..s.detector }
+                let mask = bloodstone_analysis.FitMask.reference_wafer_calib(true)
+                match bloodstone_analysis.fit_sweep(s.crystal, s.orientation, init_det, s.proj_cfg, inputs.view_of(), mask) {
+                    .Ok(fit) => {
+                        s.detector = fit.detector
+                        s.orientation = fit.orientation
+                        s.projected_spots = bloodstone_core.project_laue_pattern(s.crystal, s.orientation, s.detector, s.proj_cfg)
+                        if s.active_frame_idx < fit.per_frame_matches.len() {
+                            s.active_matches = fit.per_frame_matches.view_of()[s.active_frame_idx].clone()
+                        }
+                        s.last_fit = .Some(fit.clone())
+                        s.status_line = "Multi-frame fit (${fv.len()} frames): D=${fmt_fixed(fit.distance_mm.value, 3u64)} mm · P=${fmt_signed(fit.pitch_deg.value, 2u64)} deg · Y=${fmt_signed(fit.yaw_deg.value, 2u64)} deg · L=${fmt_signed(fit.az_lever_arm_mm.value, 1u64)} mm · RMS=${fmt_fixed(fit.rms_residual_px, 2u64)} px (${fit.total_matches} matches)"
+                        s.status_is_err = false
+                    }
+                    .Err(_) => {
+                        s.status_line = "Multi-frame fit failed: check ROI and crystal/HKL"
+                        s.status_is_err = true
+                    }
+                }
+            } else {
+                run_single_frame_fit(mut s, .AutoSearch)
+            }
+        }
+        .ToggleManualOverlay => {
+            s.manual_overlay = !s.manual_overlay
+            s.overlays.show_model = true
+            recompute_model_and_matches(mut s)
+        }
+        .NudgeManualAz(d_deg) => {
+            s.orientation.azimuth_rad = s.orientation.azimuth_rad + bloodstone_core.deg_to_rad(d_deg)
+            recompute_model_and_matches(mut s)
+        }
+        .NudgeManualMiscut(d_deg) => {
+            let next_deg = bloodstone_core.clamp_f64(bloodstone_core.rad_to_deg(s.orientation.miscut_rad) + d_deg, 0.0, 15.0)
+            s.orientation.miscut_rad = bloodstone_core.deg_to_rad(next_deg)
+            recompute_model_and_matches(mut s)
+        }
+        .NudgeManualMiscutAz(d_deg) => {
+            s.orientation.miscut_azimuth_rad = s.orientation.miscut_azimuth_rad + bloodstone_core.deg_to_rad(d_deg)
+            recompute_model_and_matches(mut s)
+        }
+        .NudgeDistance(d_mm) => {
+            s.detector.distance_mm = bloodstone_core.clamp_f64(s.detector.distance_mm + d_mm, 3.0, 100.0)
+            recompute_model_and_matches(mut s)
+        }
+        .FitFromManualGuess => {
+            run_single_frame_fit(mut s, .FromInitialGuess)
+        }
+        .SetModelCrystal(name) => {
+            match bloodstone_core.Crystal.by_name(name) {
+                .Some(c) => {
+                    s.crystal = c
+                    recompute_model_and_matches(mut s)
+                    s.status_line = "Crystal model set to ${s.crystal.name}"
+                    s.status_is_err = false
+                }
+                .None => ()
+            }
+        }
+        .SetModelSurface(h, k, l) => {
+            s.orientation = bloodstone_core.SampleOrientation {
+                surface_hkl: bloodstone_core.Hkl.new(h, k, l),
+                ..s.orientation
+            }
+            recompute_model_and_matches(mut s)
+            s.status_line = "Surface orientation set to ($h $k $l)"
+            s.status_is_err = false
+        }
+        .SelectFrameIndex(idx) => {
+            if idx < s.loaded_frames.len() {
+                s.active_frame_idx = idx
+                let lf = s.loaded_frames.view_of()[idx].clone()
+                s.det_w = lf.frame.width
+                s.det_h = lf.frame.height
+                s.counts = lf.frame.counts
+                s.current_pose = lf.pose
+                refresh_heatmap(mut s, true)
+                detect_spots_on_current(mut s)
+                s.status_line = "Frame ${idx + 1u64}/${s.loaded_frames.len()}: ${lf.source_name} (az=${fmt_signed(lf.pose.az_deg, 2u64)} deg)"
+            }
+        }
+
+        // Viewport display & tools
+        .SetColormap(c) => {
+            s.cmap = c
+            refresh_heatmap(mut s, false)
+        }
+        .ToggleScale => {
+            s.scale = match s.scale { .Log10 => .Linear, .Linear => .Log10 }
+            refresh_heatmap(mut s, false)
+        }
+        .AutoContrast => {
+            refresh_heatmap(mut s, true)
+        }
+        .ZoomIn => {
+            s.zoom = if s.zoom * 1.25f32 > 12.0f32 { 12.0f32 } else { s.zoom * 1.25f32 }
+        }
+        .ZoomOut => {
+            s.zoom = if s.zoom * 0.8f32 < 0.5f32 { 0.5f32 } else { s.zoom * 0.8f32 }
+        }
+        .ResetView => {
+            s.zoom = 1.0f32
+            s.pan_x = 0.0f32
+            s.pan_y = 0.0f32
+        }
+        .SetTool(t) => {
+            s.tool = t
+            s.drag_active = false
+        }
+        .ToggleOverlay(bit) => {
+            if bit == 0u64 { s.overlays.show_model = !s.overlays.show_model }
+            else if bit == 1u64 { s.overlays.show_detected = !s.overlays.show_detected }
+            else if bit == 2u64 { s.overlays.show_roi = !s.overlays.show_roi }
+            else if bit == 3u64 { s.overlays.show_quiver = !s.overlays.show_quiver }
+            else if bit == 4u64 { s.overlays.show_zones = !s.overlays.show_zones }
+            else if bit == 5u64 { s.overlays.show_beam = !s.overlays.show_beam }
+        }
+        .ClearMask => {
+            s.analysis_mask = bloodstone_analysis.AnalysisMask.default()
+            refresh_heatmap(mut s, true)
+            detect_spots_on_current(mut s)
+            s.status_line = "Cleared ROI and exclusion masks"
+        }
+        .ClearPrunedSpots => {
+            for i in 0..s.pruned_flags.len() { s.pruned_flags[i] = false }
+            recompute_model_and_matches(mut s)
+            s.status_line = "Restored all pruned spots"
+        }
+        .PointerDown(dx, dy) => {
+            match s.tool {
+                .DrawRoi => {
+                    s.drag_active = true
+                    s.drag_start_x = dx
+                    s.drag_start_y = dy
+                    s.drag_cur_x = dx
+                    s.drag_cur_y = dy
+                }
+                .DrawMask => {
+                    s.drag_active = true
+                    s.drag_start_x = dx
+                    s.drag_start_y = dy
+                    s.drag_cur_x = dx
+                    s.drag_cur_y = dy
+                }
+                .PruneSpot => {
+                    let best_d = 10.0
+                    let best_i = s.detected_spots.len()
+                    let dv = s.detected_spots.view_of()
+                    for i in 0..dv.len() {
+                        let d = bloodstone_core.hypot_f64(dv[i].x_px - dx.to_f64(), dv[i].y_px - dy.to_f64())
+                        if d < best_d { best_d = d; best_i = i }
+                    }
+                    if best_i < s.pruned_flags.len() {
+                        s.pruned_flags[best_i] = !s.pruned_flags[best_i]
+                        recompute_model_and_matches(mut s)
+                        s.status_line = if s.pruned_flags[best_i] { "Pruned spot #${best_i + 1u64}" } else { "Restored spot #${best_i + 1u64}" }
+                    }
+                }
+                .Inspect => ()
+            }
+        }
+        .PointerMove(dx, dy) => {
+            if s.drag_active {
+                s.drag_cur_x = dx
+                s.drag_cur_y = dy
+            }
+            if dx >= 0.0f32 && dy >= 0.0f32 && dx < s.det_w.to_f32() && dy < s.det_h.to_f32() {
+                let xi = dx.to_u64()
+                let yi = dy.to_u64()
+                let idx = yi * s.det_w.to_u64() + xi
+                s.hover_valid = true
+                s.hover_x = dx
+                s.hover_y = dy
+                s.hover_val = if idx < s.counts.len() { s.counts[idx] } else { 0i32 }
+            } else {
+                s.hover_valid = false
+            }
+        }
+        .PointerUp(dx, dy) => {
+            if s.drag_active {
+                s.drag_active = false
+                if std.f32.abs(dx - s.drag_start_x) > 4.0f32 && std.f32.abs(dy - s.drag_start_y) > 4.0f32 {
+                    match s.tool {
+                        .DrawRoi => {
+                            let roi = bloodstone_analysis.ImageRoi.from_corners(s.drag_start_x, s.drag_start_y, dx, dy, s.det_w, s.det_h)
+                            s.analysis_mask.roi = .Some(roi)
+                            refresh_heatmap(mut s, true)
+                            detect_spots_on_current(mut s)
+                            s.status_line = "Applied ROI [${roi.x_min}..${roi.x_max}, ${roi.y_min}..${roi.y_max}] · ${s.detected_spots.len()} spots"
+                        }
+                        .DrawMask => {
+                            let ex = bloodstone_analysis.ExclusionRect.from_corners(s.drag_start_x, s.drag_start_y, dx, dy, s.det_w, s.det_h)
+                            s.analysis_mask.exclusions.push(ex)
+                            refresh_heatmap(mut s, true)
+                            detect_spots_on_current(mut s)
+                            s.status_line = "Added artefact mask #${s.analysis_mask.exclusions.len()} · ${s.detected_spots.len()} spots"
+                        }
+                        _ => ()
+                    }
+                }
+            }
+        }
+        .PointerLeave => {
+            s.hover_valid = false
+            s.drag_active = false
+        }
+
+        // Hardware config panel
+        .SetRigMode(live) => {
+            s.live_mode = live
+            s.status_line = if live {
+                "Switched to LIVE Hardware mode (Pilatus ${s.rig_config.pilatus_host}:${s.rig_config.pilatus_port} · Zaber ${s.rig_config.zaber_port})"
+            } else {
+                "Switched to SIMULATED Virtual Beamline"
+            }
+            s.status_is_err = false
+        }
+        .TestPilatusPing => {
+            if !s.live_mode {
+                s.pilatus_status = s.vrig.status_summary()
+                s.status_line = s.pilatus_status.clone()
+                s.status_is_err = false
+            } else {
+                match bloodstone_hardware.PilatusCamserver.connect(s.rig_config.clone()) {
+                    .Ok(det) => {
+                        let summary = match det.status_summary() {
+                            .Ok(st) => st
+                            .Err(e) => e.describe()
+                        }
+                        bloodstone_hardware.PilatusCamserver.close(move det)
+                        s.pilatus_status = summary.clone()
+                        s.status_line = "Pilatus OK: $summary"
+                        s.status_is_err = false
+                    }
+                    .Err(e) => {
+                        s.pilatus_status = "Disconnected"
+                        s.status_line = e.describe()
+                        s.status_is_err = true
+                    }
+                }
+            }
+        }
+        .RefreshSerialPorts => {
+            s.serial_ports = bloodstone_hardware.list_serial_ports()
+            s.status_line = "Found ${s.serial_ports.len()} USB serial port(s)"
+            s.status_is_err = false
+        }
+        .SelectSerialPort(p) => {
+            s.rig_config.zaber_port = p
+        }
+        .ToggleXHomeGuard => {
+            if s.rig_config.zaber_home_enabled.len() > 0u64 {
+                s.rig_config.zaber_home_enabled[0u64] = !s.rig_config.zaber_home_enabled[0u64]
+            }
+        }
+        .SaveRigConfig => {
+            let p = bloodstone_storage.join_path(s.workspace_dir, "rig_config.json")
+            match s.rig_config.save_json(p) {
+                .Ok(_) => { s.status_line = "Saved rig_config.json"; s.status_is_err = false }
+                .Err(e) => { s.status_line = e.describe(); s.status_is_err = true }
+            }
+        }
+
+        // Workspace browser
+        .RefreshWorkspace => {
+            match bloodstone_storage.scan_workspace_dir(s.workspace_dir) {
+                .Ok(es) => {
+                    s.workspace_entries = es
+                    s.status_line = "Scanned ${s.workspace_dir} (${s.workspace_entries.len()} entries)"
+                    s.status_is_err = false
+                }
+                .Err(e) => { s.status_line = e.message; s.status_is_err = true }
+            }
+        }
+        .OpenWorkspaceEntry(idx) => {
+            if idx < s.workspace_entries.len() {
+                let entry = s.workspace_entries.view_of()[idx].clone()
+                match entry.kind {
+                    .Folder => {
+                        s.workspace_dir = entry.path
+                        match bloodstone_storage.scan_workspace_dir(s.workspace_dir) {
+                            .Ok(es) => s.workspace_entries = es
+                            .Err(_) => ()
+                        }
+                    }
+                    .Cif => {
+                        match bloodstone_core.load_cif_file(entry.path) {
+                            .Ok(xtal) => {
+                                s.crystal = xtal
+                                recompute_model_and_matches(mut s)
+                                s.status_line = "Loaded CIF crystal: ${s.crystal.name} (${s.crystal.basis.len()} atoms)"
+                                s.status_is_err = false
+                            }
+                            .Err(e) => { s.status_line = e.message; s.status_is_err = true }
+                        }
+                    }
+                    .PlateJson => {
+                        match bloodstone_automation.SamplePlate.load_json(entry.path) {
+                            .Ok(pl) => {
+                                s.plate = pl
+                                s.status_line = "Loaded plate: ${s.plate.name} (${s.plate.loaded_count()} samples)"
+                                s.status_is_err = false
+                            }
+                            .Err(e) => { s.status_line = e; s.status_is_err = true }
+                        }
+                    }
+                    _ => {
+                        match bloodstone_storage.load_path_auto(entry.path) {
+                            .Ok(frames) => {
+                                if frames.len() > 0u64 {
+                                    let first = frames.view_of()[0u64].clone()
+                                    s.loaded_frames = frames
+                                    s.active_frame_idx = 0u64
+                                    s.det_w = first.frame.width
+                                    s.det_h = first.frame.height
+                                    s.counts = first.frame.counts
+                                    s.current_pose = first.pose
+                                    s.proj_cfg = bloodstone_core.ProjectionConfig.pppl_real_rig(first.frame.threshold_kev)
+                                    s.orientation.kinematics = bloodstone_core.StageKinematics.pppl_yaw_rig(-40.0)
+                                    refresh_heatmap(mut s, true)
+                                    detect_spots_on_current(mut s)
+                                    s.show_file_dialog = false
+                                    s.tab = .Analyze
+                                    s.status_line = "Loaded ${s.loaded_frames.len()} frame(s) from ${entry.name}"
+                                    s.status_is_err = false
+                                }
+                            }
+                            .Err(e) => { s.status_line = e.message; s.status_is_err = true }
+                        }
+                    }
+                }
+            }
+        }
+        .NavigateWorkspaceUp => {
+            let len = s.workspace_dir.len()
+            let last_sep = len
+            for i in 0..len {
+                if s.workspace_dir.byte(i) == 47u8 { last_sep = i }
+            }
+            if last_sep > 0u64 && last_sep < len {
+                let out = std.Vec.with_capacity<u8>(last_sep)
+                for i in 0..last_sep { out.push(s.workspace_dir.byte(i)) }
+                s.workspace_dir = match try std.text.from_utf8(out) { .Ok(t) => t, .Err(_) => "/" }
+                match bloodstone_storage.scan_workspace_dir(s.workspace_dir) {
+                    .Ok(es) => s.workspace_entries = es
+                    .Err(_) => ()
+                }
+            }
+        }
+        .SaveCurrentFrameTiff => {
+            let fr = bloodstone_hardware.AcquiredFrame {
+                width: s.det_w, height: s.det_h, counts: s.counts.clone(),
+                exposure_s: s.exposure_s, threshold_kev: s.threshold_kev,
+            }
+            let desc = bloodstone_storage.format_pilatus_description(fr, s.current_pose, 1u64, s.selected_coord.id())
+            let path = bloodstone_storage.join_path(s.workspace_dir, "bloodstone_capture_${s.selected_coord.id()}.tif")
+            match bloodstone_storage.write_pilatus_tiff_i32(path, fr, desc) {
+                .Ok(_) => { s.status_line = "Saved TIFF: $path"; s.status_is_err = false }
+                .Err(e) => { s.status_line = e.message; s.status_is_err = true }
+            }
+        }
+        .ExportBatchCsv => {
+            let path = bloodstone_storage.join_path(s.workspace_dir, "bloodstone_batch_results.csv")
+            match bloodstone_automation.write_batch_csv(path, s.batch_results.view_of()) {
+                .Ok(_) => { s.status_line = "Exported CSV: $path"; s.status_is_err = false }
+                .Err(e) => { s.status_line = e; s.status_is_err = true }
+            }
+        }
+    }
+}
+
+// Configure initial state for deterministic headless GPU screenshot & animation verification.
+pub fn apply_demo_preset(mut s: AppState, mode: str) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let dummy_cmds = ui.Cmds.new<AppMsg>()
+    if mode == "setup" {
+        s.screen = .PlateSetup
+    } else if mode == "live" {
+        s.screen = .Workspace
+        s.tab = .Live
+    } else if mode == "sweep" {
+        s.screen = .Workspace
+        s.tab = .Sweep
+        handle_msg(mut s, .CalibrateFiducials, mut dummy_cmds)
+        handle_msg(mut s, .RunSingleSweep, mut dummy_cmds)
+        s.overlays.show_zones = true
+        s.overlays.show_quiver = true
+    } else if mode == "plate" {
+        s.screen = .Workspace
+        s.tab = .Plate
+        handle_msg(mut s, .CalibrateFiducials, mut dummy_cmds)
+        let coords = [
+            bloodstone_automation.SlotCoord { row: 1u64, col: 0u64 },
+            bloodstone_automation.SlotCoord { row: 0u64, col: 0u64 },
+            bloodstone_automation.SlotCoord { row: 0u64, col: 2u64 },
+        ]
+        run_sweep_for_coords(mut s, coords)
+        s.show_browser = true
+        handle_msg(mut s, .RefreshWorkspace, mut dummy_cmds)
+    } else if mode == "model" {
+        s.screen = .Workspace
+        s.tab = .Model
+        s.crystal = bloodstone_core.Crystal.sapphire()
+        s.orientation = bloodstone_core.SampleOrientation {
+            azimuth_rad: bloodstone_core.deg_to_rad(15.0),
+            miscut_rad: bloodstone_core.deg_to_rad(0.25),
+            miscut_azimuth_rad: bloodstone_core.deg_to_rad(60.0),
+            ..bloodstone_core.SampleOrientation.nominal(bloodstone_core.Hkl.new(0i32, 0i32, 1i32))
+        }
+        s.detector = bloodstone_core.DetectorGeometry.pilatus_100k(12.45)
+        let sim_cfg = bloodstone_sim.SimConfig { seed: 42u64, ..bloodstone_sim.SimConfig.default() }
+        let frame = bloodstone_sim.simulate_frame(s.crystal, s.orientation, s.detector, s.proj_cfg, sim_cfg)
+        s.det_w = frame.width
+        s.det_h = frame.height
+        s.counts = frame.counts
+        s.overlays.show_zones = true
+        s.overlays.show_quiver = false
+        refresh_heatmap(mut s, true)
+        detect_spots_on_current(mut s)
+        s.status_line = "General Crystallography: Sapphire Al2O3 (R-3c, 30 atoms) · (0 0 1) · ${s.projected_spots.len()} reflections"
+    } else if mode == "hardware" {
+        s.screen = .Workspace
+        s.tab = .Live
+        s.show_hardware_modal = true
+        s.serial_ports = bloodstone_hardware.list_serial_ports()
+    } else if mode == "real-si100" {
+        s.screen = .Workspace
+        s.tab = .Analyze
+        let dir = match std.sys.Env.var("BLOODSTONE_LAB_DATA_DIR") {
+            .Some(v) => v
+            .None => "qdlLaueData_261218/silicon100_azScanReal_sample5_261218"
+        }
+        match bloodstone_storage.read_legacy_scan_dir(dir) {
+            .Ok(frames) => {
+                if frames.len() > 0u64 {
+                    let mid = frames.len() / 2u64
+                    let lf = frames.view_of()[mid].clone()
+                    s.loaded_frames = frames
+                    s.active_frame_idx = mid
+                    s.det_w = lf.frame.width
+                    s.det_h = lf.frame.height
+                    s.counts = lf.frame.counts
+                    s.current_pose = lf.pose
+                    s.crystal = bloodstone_core.Crystal.silicon()
+                    s.proj_cfg = bloodstone_core.ProjectionConfig.pppl_real_rig(9.5)
+                    s.orientation = bloodstone_core.SampleOrientation {
+                        kinematics: bloodstone_core.StageKinematics.pppl_yaw_rig(-40.0),
+                        ..bloodstone_core.SampleOrientation.nominal(bloodstone_core.Hkl.new(1i32, 0i32, 0i32))
+                    }
+                    s.analysis_mask = bloodstone_analysis.AnalysisMask {
+                        roi: .Some(bloodstone_analysis.ImageRoi { x_min: 35u32, y_min: 0u32, x_max: 355u32, y_max: 195u32 }),
+                        exclusions: std.Vec.new<bloodstone_analysis.ExclusionRect>(),
+                    }
+                    s.overlays.show_zones = true
+                    s.overlays.show_quiver = true
+                    refresh_heatmap(mut s, true)
+                    detect_spots_on_current(mut s)
+                    handle_msg(mut s, .AutoFitNow, mut dummy_cmds)
+                }
+            }
+            .Err(_) => {
+                // Fallback when optional lab dataset is absent: run calibrated Si(100) demo fit
+                s.crystal = bloodstone_core.Crystal.silicon()
+                s.orientation = bloodstone_core.SampleOrientation.nominal(bloodstone_core.Hkl.new(1i32, 0i32, 0i32))
+                let sim_cfg = bloodstone_sim.SimConfig { seed: 7u64, ..bloodstone_sim.SimConfig.default() }
+                let frame = bloodstone_sim.simulate_frame(s.crystal, s.orientation, s.detector, s.proj_cfg, sim_cfg)
+                s.det_w = frame.width
+                s.det_h = frame.height
+                s.counts = frame.counts
+                s.overlays.show_zones = true
+                refresh_heatmap(mut s, true)
+                detect_spots_on_current(mut s)
+                handle_msg(mut s, .AutoFitNow, mut dummy_cmds)
+            }
+        }
+    } else if mode.len() > 12u64 && mode.byte(0u64) == 115u8 && mode.byte(1u64) == 119u8 {
+        // "sweep-frame:<0..23>" for smooth animated azimuth sweep GIF rendering
+        let idx = 0u64
+        for i in 12..mode.len() {
+            let b = mode.byte(i)
+            if b >= 48u8 && b <= 57u8 {
+                idx = idx * 10u64 + (b - 48u8).to_u64()
+            }
+        }
+        let az_deg = idx.to_f64() * 3.75
+        s.screen = .Workspace
+        s.tab = .Live
+        s.rig_calibrated = true
+        s.crystal = bloodstone_core.Crystal.diamond()
+        s.detector = bloodstone_core.DetectorGeometry {
+            pitch_rad: bloodstone_core.deg_to_rad(1.5),
+            yaw_rad: bloodstone_core.deg_to_rad(-1.2),
+            ..bloodstone_core.DetectorGeometry.pilatus_100k(12.45)
+        }
+        s.orientation = bloodstone_core.SampleOrientation {
+            azimuth_rad: bloodstone_core.deg_to_rad(20.0),
+            miscut_rad: bloodstone_core.deg_to_rad(0.0),
+            miscut_azimuth_rad: 0.0,
+            stage_az_rad: bloodstone_core.deg_to_rad(az_deg),
+            ..bloodstone_core.SampleOrientation.nominal(bloodstone_core.Hkl.new(1i32, 0i32, 0i32))
+        }
+        s.current_pose = bloodstone_hardware.StagePose { az_deg: az_deg, ..s.current_pose }
+        let sim_cfg = bloodstone_sim.SimConfig { seed: 100u64 + idx, ..bloodstone_sim.SimConfig.default() }
+        let frame = bloodstone_sim.simulate_frame(s.crystal, s.orientation, s.detector, s.proj_cfg, sim_cfg)
+        s.det_w = frame.width
+        s.det_h = frame.height
+        s.counts = frame.counts
+        s.overlays.show_zones = true
+        s.overlays.show_quiver = false
+        s.overlays.show_model = true
+        s.overlays.show_detected = true
+        refresh_heatmap(mut s, true)
+        detect_spots_on_current(mut s)
+        s.status_line = "Live Azimuth Sweep · Az = ${fmt_fixed(az_deg, 2u64)}° · Diamond (1 0 0) · ${s.active_matches.len()} reflections locked"
+    }
+}

@@ -1,0 +1,334 @@
+namespace bloodstone_core
+
+test "diamond and silicon d-spacings and selection rules" {
+    let dia = Crystal.diamond()
+    let si = Crystal.silicon()
+
+    assert std.f64.abs(dia.d_spacing(Hkl.new(1i32, 1i32, 1i32)) - 3.5668 / std.f64.sqrt(3.0)) < 1.0e-12
+    assert std.f64.abs(si.d_spacing(Hkl.new(2i32, 2i32, 0i32)) - 5.4309 / std.f64.sqrt(8.0)) < 1.0e-12
+
+    let allowed = [Hkl.new(1i32, 1i32, 1i32), Hkl.new(2i32, 2i32, 0i32), Hkl.new(3i32, 1i32, 1i32)]
+    for i in 0..allowed.len() {
+        assert dia.structure_factor_sq(allowed[i]) > 1.0
+        assert si.structure_factor_sq(allowed[i]) > 1.0
+    }
+
+    let forbidden = [Hkl.new(1i32, 0i32, 0i32), Hkl.new(2i32, 0i32, 0i32), Hkl.new(2i32, 2i32, 2i32)]
+    for i in 0..forbidden.len() {
+        assert dia.structure_factor_sq(forbidden[i]) < 1.0e-9
+        assert si.structure_factor_sq(forbidden[i]) < 1.0e-9
+    }
+}
+
+test "arbitrary surface orientations produce orthonormal frames and spots" {
+    let dia = Crystal.diamond()
+    let det = DetectorGeometry.pilatus_100k(12.0)
+    let cfg = ProjectionConfig.default()
+    let surfaces = [
+        Hkl.new(1i32, 0i32, 0i32),
+        Hkl.new(1i32, 1i32, 0i32),
+        Hkl.new(1i32, 1i32, 1i32),
+        Hkl.new(1i32, 1i32, 3i32),
+    ]
+    for i in 0..surfaces.len() {
+        let orient = SampleOrientation.nominal(surfaces[i])
+        let r = orient.crystal_to_lab_alignment(dia)
+        let id_err = r.mul_mat(r.transpose()).max_abs_diff(Mat3.identity())
+        assert id_err < 1.0e-12
+        assert std.f64.abs(r.det() - 1.0) < 1.0e-12
+
+        let spots = project_laue_pattern(dia, orient, det, cfg)
+        let on_det = 0u64
+        for j in 0..spots.len() {
+            if spots[j].on_detector {
+                on_det = on_det + 1u64
+            }
+        }
+        assert on_det > 0u64
+    }
+}
+
+test "zero miscut 100 matches analytical radial distance" {
+    let dia = Crystal.diamond()
+    let det = DetectorGeometry.pilatus_100k(12.0)
+    let orient = SampleOrientation.nominal(Hkl.new(1i32, 0i32, 0i32))
+    let cfg = ProjectionConfig.default()
+
+    let spots = project_laue_pattern(dia, orient, det, cfg)
+    assert spots.len() > 0u64
+    for i in 0..spots.len() {
+        let s = spots[i]
+        let r = hypot_f64(s.x_mm, s.y_mm)
+        let expected_r = det.distance_mm * std.f64.tan(2.0 * s.bragg_rad)
+        assert std.f64.abs(r - expected_r) < 1.0e-9
+    }
+}
+
+test "SO3 rotation invariance and composition" {
+    let dia = Crystal.diamond()
+    let det = DetectorGeometry.pilatus_100k(12.0)
+    let cfg = ProjectionConfig.default()
+
+    let o0 = SampleOrientation.nominal(Hkl.new(1i32, 0i32, 0i32))
+    let o90 = SampleOrientation { azimuth_rad: FRAC_PI_2, ..o0 }
+
+    let s0 = project_laue_pattern(dia, o0, det, cfg)
+    let s90 = project_laue_pattern(dia, o90, det, cfg)
+    assert s0.len() == s90.len()
+
+    for i in 0..s0.len() {
+        let a = s0[i]
+        let found = false
+        for j in 0..s90.len() {
+            let b = s90[j]
+            if b.hkl == a.hkl {
+                assert std.f64.abs(b.x_mm - (-a.y_mm)) < 1.0e-9
+                assert std.f64.abs(b.y_mm - a.x_mm) < 1.0e-9
+                found = true
+                break
+            }
+        }
+        assert found
+    }
+
+    let combined = SampleOrientation {
+        azimuth_rad: deg_to_rad(45.0),
+        miscut_rad: deg_to_rad(5.0),
+        miscut_azimuth_rad: deg_to_rad(32.0),
+        ..SampleOrientation.nominal(Hkl.new(1i32, 1i32, 3i32))
+    }
+    let r = combined.crystal_to_lab(dia)
+    let b = dia.lattice.b_matrix()
+    let g = b.mul_vec(Vec3.new(3.0, 1.0, 1.0))
+    let g_rot = r.mul_vec(g)
+    assert std.f64.abs(g.norm() - g_rot.norm()) < 1.0e-13
+}
+
+test "mm px round trip" {
+    let det = DetectorGeometry.pilatus_100k(12.0)
+    let pts: [(f64, f64)] = [(0.0, 0.0), (12.34, -5.67), (-25.0, 11.2)]
+    for i in 0..pts.len() {
+        let p = pts[i]
+        let px = det.mm_to_px(p.0, p.1)
+        let mm = det.px_to_mm(px.0, px.1)
+        assert std.f64.abs(p.0 - mm.0) < 1.0e-12
+        assert std.f64.abs(p.1 - mm.1) < 1.0e-12
+    }
+}
+
+test "frame projector matches full enumeration" {
+    let dia = Crystal.diamond()
+    let orient = SampleOrientation {
+        azimuth_rad: deg_to_rad(28.5),
+        miscut_rad: deg_to_rad(0.38),
+        miscut_azimuth_rad: deg_to_rad(137.0),
+        ..SampleOrientation.nominal(Hkl.new(1i32, 1i32, 3i32))
+    }
+    let det = DetectorGeometry {
+        pitch_rad: deg_to_rad(1.5),
+        yaw_rad: deg_to_rad(-1.2),
+        beam_center_x_px: 245.3,
+        beam_center_y_px: 96.3,
+        ..DetectorGeometry.pilatus_100k(12.45)
+    }
+
+    let cfg = ProjectionConfig.default()
+    let spots = project_laue_pattern(dia, orient, det, cfg)
+    let projector = FrameProjector.new(dia, orient, det)
+    assert spots.len() > 0u64
+
+    for i in 0..spots.len() {
+        let s = spots[i]
+        match projector.project_hkl(s.hkl, .Some(s.d_spacing_angstrom)) {
+            .Some(p) => {
+                assert std.f64.abs(p.x_mm - s.x_mm) < 1.0e-12
+                assert std.f64.abs(p.y_mm - s.y_mm) < 1.0e-12
+                assert std.f64.abs(p.x_px - s.x_px) < 1.0e-12
+                assert std.f64.abs(p.y_px - s.y_px) < 1.0e-12
+                assert std.f64.abs(p.bragg_rad - s.bragg_rad) < 1.0e-12
+                assert std.f64.abs(p.energy_kev - s.energy_kev) < 1.0e-12
+                assert p.on_detector == s.on_detector
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "B matrix inverse metric identity for hexagonal and triclinic" {
+    let lattices = [
+        Lattice.hexagonal(4.758, 12.991),
+        Lattice { a: 5.1, b: 6.3, c: 7.4, alpha_deg: 78.0, beta_deg: 83.0, gamma_deg: 106.0 },
+        Lattice { a: 4.2, b: 5.8, c: 9.1, alpha_deg: 67.5, beta_deg: 94.0, gamma_deg: 112.5 },
+    ]
+    for i in 0..lattices.len() {
+        let lat = lattices[i]
+        let b = lat.b_matrix()
+        let g = lat.metric_tensor()
+        let prod = b.transpose().mul_mat(b).mul_mat(g)
+        assert prod.max_abs_diff(Mat3.identity()) < 1.0e-11
+    }
+}
+
+test "CIF parser reproduces diamond and sapphire structures" {
+    let diamond_cif = "# Diamond Fd-3m\ndata_diamond\n_chemical_name_common 'Diamond'\n_cell_length_a 3.5668(2)\n_cell_length_b 3.5668(2)\n_cell_length_c 3.5668(2)\n_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 90\nloop_\n_space_group_symop_operation_xyz\n'x, y, z'\n'x, y+1/2, z+1/2'\n'x+1/2, y, z+1/2'\n'x+1/2, y+1/2, z'\n'x+1/4, y+1/4, z+1/4'\n'x+1/4, y+3/4, z+3/4'\n'x+3/4, y+1/4, z+3/4'\n'x+3/4, y+3/4, z+1/4'\nloop_\n_atom_site_label\n_atom_site_type_symbol\n_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\nC1 C 0.0 0.0 0.0\n"
+    match parse_cif("dia", diamond_cif) {
+        .Ok(dia_cif) => {
+            assert dia_cif.name == "Diamond"
+            assert dia_cif.basis.len() == 8u64
+            assert dia_cif.structure_factor_sq(Hkl.new(1i32, 1i32, 1i32)) > 1.0
+            assert dia_cif.structure_factor_sq(Hkl.new(2i32, 0i32, 0i32)) < 1.0e-9
+        }
+        .Err(_) => assert false
+    }
+
+    let sap = Crystal.sapphire()
+    assert sap.name == "Sapphire"
+    assert sap.basis.len() == 30u64
+    let n_al = 0u64
+    let n_o = 0u64
+    for site in sap.basis {
+        if site.element == "Al" {
+            n_al = n_al + 1u64
+        } else if site.element == "O" {
+            n_o = n_o + 1u64
+        }
+    }
+    assert n_al == 12u64
+    assert n_o == 18u64
+    assert std.f64.abs(sap.d_spacing(Hkl.new(0i32, 0i32, 6i32)) - 12.991 / 6.0) < 1.0e-9
+    assert sap.structure_factor_sq(Hkl.new(0i32, 0i32, 6i32)) > 1.0
+    assert sap.structure_factor_sq(Hkl.new(0i32, 0i32, 3i32)) < 1.0e-9
+
+    match parse_cif("bad", "data_empty\n_cell_length_a 3.0\n") {
+        .Ok(_) => assert false
+        .Err(_) => ()
+    }
+}
+
+test "project_reflections matches project_laue_pattern" {
+    let cfg = ProjectionConfig.default()
+    let det = DetectorGeometry.pilatus_100k(12.0)
+
+    let sap = Crystal.sapphire()
+    let o_sap = SampleOrientation {
+        azimuth_rad: deg_to_rad(42.0),
+        miscut_rad: deg_to_rad(0.4),
+        ..SampleOrientation.nominal(Hkl.new(0i32, 0i32, 1i32))
+    }
+    let a = project_laue_pattern(sap, o_sap, det, cfg)
+    let refs = enumerate_allowed_reflections(sap, cfg)
+    let proj = FrameProjector.new(sap, o_sap, det)
+    let b = project_reflections(refs.view_of(), proj, cfg)
+    assert a.len() == b.len()
+    let on_det = 0u64
+    for i in 0..a.len() {
+        if a[i].on_detector { on_det = on_det + 1u64 }
+        assert a[i].hkl == b[i].hkl
+        assert std.f64.abs(a[i].x_px - b[i].x_px) < 1.0e-12
+        assert std.f64.abs(a[i].y_px - b[i].y_px) < 1.0e-12
+    }
+    assert on_det > 5u64
+}
+
+test "PPPL yaw kinematics and lever arm shift spots asymmetrically" {
+    let si = Crystal.silicon()
+    let det = DetectorGeometry {
+        beam_center_x_px: 210.0,
+        beam_center_y_px: 64.0,
+        ..DetectorGeometry.pilatus_100k(9.5)
+    }
+    let cfg = ProjectionConfig.pppl_real_rig(9.5)
+
+    let o0 = SampleOrientation {
+        azimuth_rad: deg_to_rad(44.0),
+        kinematics: StageKinematics.pppl_yaw_rig(-42.0),
+        ..SampleOrientation.nominal(Hkl.new(1i32, 0i32, 0i32))
+    }
+    let o1 = SampleOrientation { stage_az_rad: deg_to_rad(2.0), ..o0 }
+
+    let s0 = project_laue_pattern(si, o0, det, cfg)
+    let s1 = project_laue_pattern(si, o1, det, cfg)
+
+    let found_left = false
+    let found_right = false
+    let dr_left = 0.0
+    let dr_right = 0.0
+
+    for i in 0..s0.len() {
+        let sp = s0[i]
+        if !found_left && sp.on_detector && sp.x_mm < -5.0 && std.f64.abs(sp.y_mm) < 8.0 {
+            for j in 0..s1.len() {
+                if s1[j].hkl == sp.hkl {
+                    dr_left = s1[j].x_px - sp.x_px
+                    found_left = true
+                    break
+                }
+            }
+        }
+        if !found_right && sp.on_detector && sp.x_mm > 5.0 && std.f64.abs(sp.y_mm) < 8.0 {
+            for j in 0..s1.len() {
+                if s1[j].hkl == sp.hkl {
+                    dr_right = s1[j].x_px - sp.x_px
+                    found_right = true
+                    break
+                }
+            }
+        }
+    }
+    assert found_left && found_right
+    assert dr_left > 2.0
+    assert std.f64.abs(dr_left) > std.f64.abs(dr_right) + 1.0
+}
+
+test "load_cif_file works cleanly under std.sys.MemFs" {
+    let cif_body = "data_si\n_chemical_name_common SiliconMem\n_cell_length_a 5.4309\n_cell_length_b 5.4309\n_cell_length_c 5.4309\n_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 90\nloop_\n_atom_site_label\n_atom_site_type_symbol\n_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\nSi1 Si 0.0 0.0 0.0\n"
+    provide { std.sys.MemFs() } {
+        let _ = try std.sys.Fs.make_dir_all("/mem")
+        let _ = try std.sys.Fs.write("/mem/si.cif", std.bytes.of_str(cif_body))
+        match load_cif_file("/mem/si.cif") {
+            .Ok(c) => {
+                assert c.name == "SiliconMem"
+                assert c.basis.len() == 1u64
+                assert std.f64.abs(c.lattice.a - 5.4309) < 1.0e-12
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "property: triclinic B-matrix, SO3 quaternions, and detector round-trips" {
+    let seed = 0x517cc1b727220a95u64
+    let det = DetectorGeometry.pilatus_100k(11.35)
+    for _ in 0..64 {
+        seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let u0 = ((seed >> 32u64) & 65535u64).to_f64() / 65535.0
+        seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let u1 = ((seed >> 32u64) & 65535u64).to_f64() / 65535.0
+        seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let u2 = ((seed >> 32u64) & 65535u64).to_f64() / 65535.0
+
+        let lat = Lattice {
+            a: 3.0 + u0 * 5.0,
+            b: 3.0 + u1 * 5.0,
+            c: 3.0 + u2 * 7.0,
+            alpha_deg: 68.0 + u0 * 44.0,
+            beta_deg: 68.0 + u1 * 44.0,
+            gamma_deg: 68.0 + u2 * 44.0,
+        }
+        let b = lat.b_matrix()
+        let g = lat.metric_tensor()
+        assert b.transpose().mul_mat(b).mul_mat(g).max_abs_diff(Mat3.identity()) < 1.0e-10
+
+        let q = Quat.from_axis_angle(Vec3.new(u0 - 0.5, u1 - 0.5, u2 + 0.1), (u0 - 0.5) * TAU)
+        let r = q.to_mat3()
+        assert r.mul_mat(r.transpose()).max_abs_diff(Mat3.identity()) < 1.0e-12
+        assert std.f64.abs(r.det() - 1.0) < 1.0e-12
+
+        let xm = (u0 - 0.5) * 80.0
+        let ym = (u1 - 0.5) * 30.0
+        let px = det.mm_to_px(xm, ym)
+        let mm = det.px_to_mm(px.0, px.1)
+        assert std.f64.abs(mm.0 - xm) < 1.0e-12
+        assert std.f64.abs(mm.1 - ym) < 1.0e-12
+    }
+}

@@ -1,0 +1,418 @@
+namespace bloodstone_sim
+
+@derive(Copy, Eq, std.Json)
+pub struct SimConfig {
+    pub exposure_s: f64
+    pub threshold_kev: f64
+    pub tube_kv: f64
+    pub spot_sigma_px: f64
+    pub direct_beam_flux: f64
+    pub halo_flux: f64
+    pub halo_radius_px: f64
+    pub background_rate: f64
+    pub seed: u64
+    pub include_dead_pixels: bool
+}
+
+pub fn SimConfig.default() -> SimConfig {
+    SimConfig {
+        exposure_s: 2.0,
+        threshold_kev: 3.0,
+        tube_kv: 30.0,
+        spot_sigma_px: 1.4,
+        direct_beam_flux: 25000.0,
+        halo_flux: 180.0,
+        halo_radius_px: 26.0,
+        background_rate: 1.2,
+        seed: 42u64,
+        include_dead_pixels: true,
+    }
+}
+
+@derive(std.Json)
+pub struct SimFrame {
+    pub width: u32
+    pub height: u32
+    pub counts: std.Vec<i32>
+    pub exposure_s: f64
+    pub spots: std.Vec<bloodstone_core.ProjectedSpot>
+}
+
+@derive(Copy)
+priv struct SplitMix64 {
+    state: u64
+}
+
+priv fn splitmix_next_u64(mut rng: SplitMix64) -> u64 {
+    rng.state = rng.state.wrapping_add(0x9e3779b97f4a7c15u64)
+    let z = rng.state
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    z ^ (z >> 31u64)
+}
+
+priv fn splitmix_next_f64_open(mut rng: SplitMix64) -> f64 {
+    let bits = splitmix_next_u64(mut rng) >> 11u64
+    (bits.to_f64() + 0.5) * (1.0 / 9007199254740992.0)
+}
+
+priv fn splitmix_next_normal(mut rng: SplitMix64) -> f64 {
+    let u1 = splitmix_next_f64_open(mut rng)
+    let u2 = splitmix_next_f64_open(mut rng)
+    std.f64.sqrt(-2.0 * std.f64.ln(u1)) * std.f64.cos(bloodstone_core.TAU * u2)
+}
+
+priv fn splitmix_sample_poisson(mut rng: SplitMix64, lambda: f64) -> i32 {
+    if lambda <= 0.0 || !std.f64.is_finite(lambda) {
+        return 0i32
+    }
+    if lambda < 30.0 {
+        let lim = std.f64.exp(-lambda)
+        let k = 0i32
+        let p = 1.0
+        while true {
+            k = k + 1i32
+            p = p * splitmix_next_f64_open(mut rng)
+            if p <= lim {
+                return k - 1i32
+            }
+        }
+        0i32
+    } else {
+        let draw = std.f64.round(lambda + std.f64.sqrt(lambda) * splitmix_next_normal(mut rng))
+        let clamped = bloodstone_core.clamp_f64(draw, 0.0, 2147483647.0)
+        clamped.to_i64().to_i32()
+    }
+}
+
+pub fn simulate_frame(
+    crystal: bloodstone_core.Crystal,
+    orientation: bloodstone_core.SampleOrientation,
+    detector: bloodstone_core.DetectorGeometry,
+    proj_cfg: bloodstone_core.ProjectionConfig,
+    sim_cfg: SimConfig,
+) -> SimFrame {
+    let width = detector.width_px.to_u64()
+    let height = detector.height_px.to_u64()
+    let n_px = width * height
+    let bg_init = bloodstone_core.max_f64(sim_cfg.background_rate, 0.0) * sim_cfg.exposure_s
+    let expected = std.Vec.with_capacity<f64>(n_px)
+
+    let cx = detector.beam_center_x_px
+    let cy = detector.beam_center_y_px
+    let core_sigma2 = 2.6 * 2.6
+    let hr = bloodstone_core.max_f64(sim_cfg.halo_radius_px, 1.0)
+    let halo_r0_sq = hr * hr
+
+    for y in 0..height {
+        let dy = y.to_f64() - cy
+        let dy2 = dy * dy
+        for x in 0..width {
+            let dx = x.to_f64() - cx
+            let r2 = dx * dx + dy2
+            let core = sim_cfg.direct_beam_flux * std.f64.exp(-0.5 * r2 / core_sigma2)
+            let halo = sim_cfg.halo_flux / std.f64.pow(1.0 + r2 / halo_r0_sq, 1.5)
+            expected.push(bg_init + (core + halo) * sim_cfg.exposure_s)
+        }
+    }
+
+    let spots = bloodstone_core.project_laue_pattern(crystal, orientation, detector, proj_cfg)
+    let sigma = bloodstone_core.max_f64(sim_cfg.spot_sigma_px, 0.3)
+    let inv_2sig2 = 0.5 / (sigma * sigma)
+    let radius = std.f64.ceil(sigma * 4.5).to_i64()
+    let spot_peak_base = 350.0
+    let w_i64 = width.to_i64()
+    let h_i64 = height.to_i64()
+
+    for si in 0..spots.len() {
+        let spot = spots[si]
+        if !spot.on_detector {
+            continue
+        }
+        if spot.energy_kev < sim_cfg.threshold_kev || spot.energy_kev >= sim_cfg.tube_kv {
+            continue
+        }
+        let brem = bloodstone_core.clamp_f64((sim_cfg.tube_kv - spot.energy_kev) / spot.energy_kev, 0.0, 6.0)
+        let amp = spot_peak_base * spot.rel_intensity * (0.4 + 0.35 * brem) * sim_cfg.exposure_s
+
+        let x_lo_i = std.f64.floor(spot.x_px).to_i64() - radius
+        let x_hi_i = std.f64.ceil(spot.x_px).to_i64() + radius
+        let y_lo_i = std.f64.floor(spot.y_px).to_i64() - radius
+        let y_hi_i = std.f64.ceil(spot.y_px).to_i64() + radius
+
+        let x_min = (if x_lo_i < 0i64 { 0i64 } else { x_lo_i }).to_u64()
+        let x_max = (if x_hi_i >= w_i64 { w_i64 - 1i64 } else { x_hi_i }).to_u64()
+        let y_min = (if y_lo_i < 0i64 { 0i64 } else { y_lo_i }).to_u64()
+        let y_max = (if y_hi_i >= h_i64 { h_i64 - 1i64 } else { y_hi_i }).to_u64()
+
+        for y in y_min..=y_max {
+            let dy = y.to_f64() - spot.y_px
+            let dy2 = dy * dy
+            let row_off = y * width
+            for x in x_min..=x_max {
+                let dx = x.to_f64() - spot.x_px
+                let r2 = dx * dx + dy2
+                let idx = row_off + x
+                expected[idx] = expected[idx] + amp * std.f64.exp(-r2 * inv_2sig2)
+            }
+        }
+    }
+
+    let rng = SplitMix64 { state: sim_cfg.seed }
+    let counts = std.Vec.with_capacity<i32>(n_px)
+    for i in 0..n_px {
+        counts.push(splitmix_sample_poisson(mut rng, expected[i]))
+    }
+
+    if sim_cfg.include_dead_pixels {
+        let dead = [
+            (18u64, 42u64), (119u64, 130u64), (203u64, 55u64), (291u64, 144u64),
+            (372u64, 88u64), (440u64, 29u64), (305u64, 19u64), (64u64, 171u64),
+        ]
+        for i in 0..dead.len() {
+            let dp = dead[i]
+            if dp.0 < width && dp.1 < height {
+                counts[dp.1 * width + dp.0] = -1i32
+            }
+        }
+    }
+
+    SimFrame {
+        width: detector.width_px,
+        height: detector.height_px,
+        counts: counts,
+        exposure_s: sim_cfg.exposure_s,
+        spots: spots,
+    }
+}
+
+pub fn subtract_radial_median(frame: SimFrame, beam_center_x: f64, beam_center_y: f64) -> std.Vec<f32> {
+    let width = frame.width.to_u64()
+    let height = frame.height.to_u64()
+    let n_px = width * height
+    let wf = width.to_f64()
+    let hf = height.to_f64()
+
+    let r0 = bloodstone_core.hypot_f64(0.0 - beam_center_x, 0.0 - beam_center_y)
+    let r1 = bloodstone_core.hypot_f64(wf - beam_center_x, 0.0 - beam_center_y)
+    let r2 = bloodstone_core.hypot_f64(0.0 - beam_center_x, hf - beam_center_y)
+    let r3 = bloodstone_core.hypot_f64(wf - beam_center_x, hf - beam_center_y)
+    let mr = bloodstone_core.max_f64(bloodstone_core.max_f64(r0, r1), bloodstone_core.max_f64(r2, r3))
+    let max_r = std.f64.ceil(mr).to_u64() + 1u64
+    let n_bins = max_r + 1u64
+
+    let bins = std.Vec.with_capacity<std.Vec<i32>>(n_bins)
+    for _ in 0..n_bins {
+        bins.push(std.Vec.new<i32>())
+    }
+    let radii = std.Vec.with_capacity<f64>(n_px)
+
+    for y in 0..height {
+        let dy = y.to_f64() - beam_center_y
+        let row_off = y * width
+        for x in 0..width {
+            let dx = x.to_f64() - beam_center_x
+            let r = bloodstone_core.hypot_f64(dx, dy)
+            radii.push(r)
+            let val = frame.counts[row_off + x]
+            if val >= 0i32 {
+                let b_raw = std.f64.round(r).to_u64()
+                let bin = if b_raw > max_r { max_r } else { b_raw }
+                bins[bin].push(val)
+            }
+        }
+    }
+
+    let profile = std.Vec.with_capacity<f32>(n_bins)
+    for bin in 0..n_bins {
+        let n = bins[bin].len()
+        if n == 0u64 {
+            profile.push(0.0f32)
+        } else {
+            bins[bin].sort_by(|a: i32, b: i32| -> std.Ordering {
+                if a < b { .Less } else if a > b { .Greater } else { .Equal }
+            })
+            let mid = n / 2u64
+            let med = bins[bin][mid]
+            if n % 2u64 == 1u64 {
+                profile.push(med.to_f32())
+            } else {
+                let lo_v = bins[bin][mid - 1u64]
+                profile.push(0.5f32 * (lo_v.to_f32() + med.to_f32()))
+            }
+        }
+    }
+
+    let out = std.Vec.with_capacity<f32>(n_px)
+    for i in 0..n_px {
+        let val = frame.counts[i]
+        if val < 0i32 {
+            out.push(0.0f32)
+        } else {
+            let r = radii[i]
+            let lo_raw = std.f64.floor(r).to_u64()
+            let lo = if lo_raw > max_r { max_r } else { lo_raw }
+            let hi = if lo + 1u64 > max_r { max_r } else { lo + 1u64 }
+            let t = (r - lo.to_f64()).to_f32()
+            let bg = profile[lo] * (1.0f32 - t) + profile[hi] * t
+            out.push(val.to_f32() - bg)
+        }
+    }
+    out
+}
+
+test "deterministic and scales with exposure" {
+    let dia = bloodstone_core.Crystal.diamond()
+    let orient = bloodstone_core.SampleOrientation.nominal(bloodstone_core.Hkl.new(1i32, 0i32, 0i32))
+    let det = bloodstone_core.DetectorGeometry.pilatus_100k(12.0)
+    let proj = bloodstone_core.ProjectionConfig.default()
+
+    let cfg1 = SimConfig { exposure_s: 1.0, seed: 123u64, ..SimConfig.default() }
+    let f1a = simulate_frame(dia, orient, det, proj, cfg1)
+    let f1b = simulate_frame(dia, orient, det, proj, cfg1)
+    assert f1a.counts.len() == f1b.counts.len()
+    for i in 0..f1a.counts.len() {
+        assert f1a.counts[i] == f1b.counts[i]
+    }
+
+    let cfg2 = SimConfig { exposure_s: 5.0, seed: 123u64, ..SimConfig.default() }
+    let f2 = simulate_frame(dia, orient, det, proj, cfg2)
+
+    let sum1 = 0i64
+    let sum2 = 0i64
+    for i in 0..f1a.counts.len() {
+        if f1a.counts[i] >= 0i32 { sum1 = sum1 + f1a.counts[i].to_i64() }
+        if f2.counts[i] >= 0i32 { sum2 = sum2 + f2.counts[i].to_i64() }
+    }
+    assert sum2 > sum1 * 4i64
+}
+
+priv fn find_local_peak(frame: SimFrame, cx: f64, cy: f64) -> (f64, f64) {
+    let w = frame.width.to_i64()
+    let h = frame.height.to_i64()
+    let rx = std.f64.round(cx).to_i64()
+    let ry = std.f64.round(cy).to_i64()
+    let bx = rx.to_f64()
+    let by = ry.to_f64()
+    let bv = -2147483647i32
+    let y0 = if ry - 4i64 < 0i64 { 0i64 } else { ry - 4i64 }
+    let y1 = if ry + 4i64 >= h { h - 1i64 } else { ry + 4i64 }
+    let x0 = if rx - 4i64 < 0i64 { 0i64 } else { rx - 4i64 }
+    let x1 = if rx + 4i64 >= w { w - 1i64 } else { rx + 4i64 }
+    let yy = y0
+    while yy <= y1 {
+        let xx = x0
+        while xx <= x1 {
+            let v = frame.counts[(yy * w + xx).to_u64()]
+            if v > bv {
+                bv = v
+                bx = xx.to_f64()
+                by = yy.to_f64()
+            }
+            xx = xx + 1i64
+        }
+        yy = yy + 1i64
+    }
+    (bx, by)
+}
+
+test "bright spot peaks match projected coordinates and shift with miscut" {
+    let dia = bloodstone_core.Crystal.diamond()
+    let det = bloodstone_core.DetectorGeometry.pilatus_100k(12.0)
+    let proj = bloodstone_core.ProjectionConfig.default()
+    let sim_cfg = SimConfig { exposure_s: 4.0, include_dead_pixels: false, seed: 7u64, ..SimConfig.default() }
+
+    let o0 = bloodstone_core.SampleOrientation.nominal(bloodstone_core.Hkl.new(1i32, 0i32, 0i32))
+    let f0 = simulate_frame(dia, o0, det, proj, sim_cfg)
+
+    let best_idx = 0u64
+    let best_int = -1.0
+    for i in 0..f0.spots.len() {
+        let s = f0.spots[i]
+        let r = bloodstone_core.hypot_f64(s.x_px - det.beam_center_x_px, s.y_px - det.beam_center_y_px)
+        if s.on_detector && s.rel_intensity > 0.5 && r > 25.0 && s.rel_intensity > best_int {
+            best_int = s.rel_intensity
+            best_idx = i
+        }
+    }
+    assert best_int > 0.5
+    let target = f0.spots[best_idx]
+
+    let p0 = find_local_peak(f0, target.x_px, target.y_px)
+    assert bloodstone_core.hypot_f64(p0.0 - target.x_px, p0.1 - target.y_px) < 1.0
+
+    let o1 = bloodstone_core.SampleOrientation { miscut_rad: bloodstone_core.deg_to_rad(3.0), ..o0 }
+    let f1 = simulate_frame(dia, o1, det, proj, sim_cfg)
+    let found_moved = false
+    for i in 0..f1.spots.len() {
+        let s = f1.spots[i]
+        if s.hkl == target.hkl && s.on_detector {
+            let p1 = find_local_peak(f1, s.x_px, s.y_px)
+            assert bloodstone_core.hypot_f64(p1.0 - s.x_px, p1.1 - s.y_px) < 1.0
+            assert bloodstone_core.hypot_f64(p1.0 - p0.0, p1.1 - p0.1) > 2.0
+            found_moved = true
+            break
+        }
+    }
+    assert found_moved
+}
+
+test "radial median subtraction suppresses halo and preserves spots" {
+    let dia = bloodstone_core.Crystal.diamond()
+    let orient = bloodstone_core.SampleOrientation.nominal(bloodstone_core.Hkl.new(1i32, 1i32, 3i32))
+    let det = bloodstone_core.DetectorGeometry.pilatus_100k(12.0)
+    let proj = bloodstone_core.ProjectionConfig.default()
+    let sim_cfg = SimConfig { exposure_s: 3.0, include_dead_pixels: false, seed: 99u64, ..SimConfig.default() }
+
+    let frame = simulate_frame(dia, orient, det, proj, sim_cfg)
+    let sub = subtract_radial_median(frame, det.beam_center_x_px, det.beam_center_y_px)
+
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let cx = det.beam_center_x_px
+    let cy = det.beam_center_y_px
+
+    let raw_sq = 0.0
+    let sub_sq = 0.0
+    let n = 0u64
+    for y in 0..h {
+        for x in 0..w {
+            let r = bloodstone_core.hypot_f64(x.to_f64() - cx, y.to_f64() - cy)
+            if r < 15.0 || r > 55.0 {
+                continue
+            }
+            let near_spot = for i in 0..frame.spots.len() {
+                let s = frame.spots[i]
+                if s.on_detector && bloodstone_core.hypot_f64(x.to_f64() - s.x_px, y.to_f64() - s.y_px) < 5.0 {
+                    break true
+                }
+            } else {
+                false
+            }
+            if near_spot {
+                continue
+            }
+            let idx = y * w + x
+            let rv = frame.counts[idx].to_f64()
+            let sv = sub[idx].to_f64()
+            raw_sq = raw_sq + rv * rv
+            sub_sq = sub_sq + sv * sv
+            n = n + 1u64
+        }
+    }
+    let raw_rms = std.f64.sqrt(raw_sq / n.to_f64())
+    let sub_rms = std.f64.sqrt(sub_sq / n.to_f64())
+    assert sub_rms < 0.2 * raw_rms
+
+    let checked_bright = false
+    for i in 0..frame.spots.len() {
+        let s = frame.spots[i]
+        if s.on_detector && s.rel_intensity > 0.5 && bloodstone_core.hypot_f64(s.x_px - cx, s.y_px - cy) > 15.0 {
+            let idx = std.f64.round(s.y_px).to_u64() * w + std.f64.round(s.x_px).to_u64()
+            assert sub[idx] > 100.0f32
+            checked_bright = true
+            break
+        }
+    }
+    assert checked_bright
+}

@@ -1,0 +1,123 @@
+namespace bloodstone_hardware
+
+test "parse_camsetup handles real Pilatus multi-line format" {
+    let raw = "15 OK Camera definition:\nCamera name: PILATUS 100K-S\nCamera state: STANDBY\nExposure time: 1.500\nShutter is: closed\nTarget file:\n/home/det/p2_det/images/nfs/pilatus2_001.tif\n"
+    let st = parse_camsetup(raw)
+    assert st.camera_name == "PILATUS 100K-S"
+    assert st.camera_state == "STANDBY"
+    assert st.exposure_time == "1.500"
+    assert st.shutter == "closed"
+    assert st.target_file == "pilatus2_001.tif"
+}
+
+test "Zaber ASCII chain mock discovery, motion, soft limits, X homing guard, and zeroing" {
+    provide { std.sys.MemFs(), std.sys.SystemProcess } {
+        let cfg = RigConfig.default()
+        cfg.soft_limits[Axis.Tip.index()] = .Some(AxisLimits { min: -5.0, max: 15.0 })
+
+        let chain = match ZaberAsciiChain.connect_with(.Mock(MockZaberBus.pppl_5axis()), "mock://zaber", cfg) {
+            .Ok(c) => move c
+            .Err(_) => { assert false; return }
+        }
+
+        assert chain.axes.view_of()[0u64].serial == 150844u32
+        assert chain.axes.view_of()[0u64].model_name == "X-LSM (A)"
+        assert !chain.home_enabled(.X)
+        assert chain.home_enabled(.Y)
+
+        match chain.move_absolute(.X, 25.0) { .Ok(_) => (), .Err(_) => assert false }
+        match chain.move_absolute(.Y, 16.5) { .Ok(_) => (), .Err(_) => assert false }
+        match chain.move_relative(.Az, 1.25) { .Ok(_) => (), .Err(_) => assert false }
+
+        match chain.pose() {
+            .Ok(p) => {
+                assert std.f64.abs(p.x_mm - 25.0) < 1.0e-4
+                assert std.f64.abs(p.y_mm - 16.5) < 1.0e-4
+                assert std.f64.abs(p.az_deg - 1.25) < 1.0e-3
+            }
+            .Err(_) => assert false
+        }
+
+        match chain.move_absolute(.Tip, 20.0) {
+            .Err(.SoftLimitExceeded { axis: _, target: _, limits: _ }) => ()
+            _ => assert false
+        }
+
+        match chain.home_axis(.X) {
+            .Err(_) => ()
+            .Ok(_) => assert false
+        }
+        match chain.home_axis(.Y) { .Ok(_) => (), .Err(_) => assert false }
+        match chain.pose() {
+            .Ok(p) => assert std.f64.abs(p.y_mm) < 1.0e-6
+            .Err(_) => assert false
+        }
+
+        match chain.set_position_zero(.X) { .Ok(_) => (), .Err(_) => assert false }
+        match chain.pose() {
+            .Ok(p) => assert std.f64.abs(p.x_mm) < 1.0e-6
+            .Err(_) => assert false
+        }
+
+        match chain.stop_all() { .Ok(_) => (), .Err(_) => assert false }
+    }
+}
+
+test "RigConfig JSON round trip under MemFs" {
+    let cfg = RigConfig.default()
+    assert !cfg.zaber_home_enabled[Axis.X.index()]
+    provide { std.sys.MemFs() } {
+        let _ = try std.sys.Fs.make_dir_all("/cfg")
+        match cfg.save_json("/cfg/rig_config.json") { .Ok(_) => (), .Err(_) => assert false }
+        match RigConfig.load_json("/cfg/rig_config.json") {
+            .Ok(loaded) => {
+                assert loaded.pilatus_host == cfg.pilatus_host
+                assert loaded.pilatus_port == cfg.pilatus_port
+                assert loaded.zaber_serials[0u64] == 150844u32
+                assert !loaded.zaber_home_enabled[0u64]
+                assert loaded.zaber_home_enabled[1u64]
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "VirtualBeamline soft limits and loaded vs empty pinholes" {
+    let rig = VirtualBeamline.demo_rig(0.0)
+    rig.soft_limits[Axis.Tip.index()] = .Some(AxisLimits { min: -5.0, max: 5.0 })
+    let before = match rig.pose() { .Ok(p) => p, .Err(_) => { assert false; return } }
+    match rig.move_absolute(.Tip, 6.5) {
+        .Err(.SoftLimitExceeded { axis: _, target: _, limits: _ }) => ()
+        _ => assert false
+    }
+    let after = match rig.pose() { .Ok(p) => p, .Err(_) => { assert false; return } }
+    assert after == before
+
+    // Move to loaded pinhole A3 (Diamond 113) vs empty pinhole B2
+    let a3 = rig.plate.slot_true_stage_xy(0u64, 2u64)
+    let _ = rig.move_absolute(.X, a3.0)
+    let _ = rig.move_absolute(.Y, a3.1)
+    let f_loaded = match rig.acquire_frame(2.0) { .Ok(f) => f, .Err(_) => { assert false; return } }
+
+    let b2 = rig.plate.slot_true_stage_xy(1u64, 1u64)
+    let _ = rig.move_absolute(.X, b2.0)
+    let _ = rig.move_absolute(.Y, b2.1)
+    let f_empty = match rig.acquire_frame(2.0) { .Ok(f) => f, .Err(_) => { assert false; return } }
+
+    let max_loaded = 0i32
+    let max_empty = 0i32
+    let w = f_loaded.width.to_u64()
+    let h = f_loaded.height.to_u64()
+    for y in 0..h {
+        for x in 0..w {
+            let r = bloodstone_core.hypot_f64(x.to_f64() - 245.3, y.to_f64() - 96.3)
+            if r > 25.0 {
+                let vl = f_loaded.counts[y * w + x]
+                let ve = f_empty.counts[y * w + x]
+                if vl > max_loaded { max_loaded = vl }
+                if ve > max_empty { max_empty = ve }
+            }
+        }
+    }
+    assert max_loaded > max_empty * 3i32
+}

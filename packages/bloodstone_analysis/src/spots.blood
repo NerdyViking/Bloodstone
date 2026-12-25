@@ -1,0 +1,334 @@
+namespace bloodstone_analysis
+
+@derive(Copy, Eq, std.Json)
+pub struct SpotFinderConfig {
+    pub snr_threshold: f32
+    pub beam_mask_radius_px: f64
+    pub min_pixels: u64
+    pub max_pixels: u64
+    pub roi_pad_px: u64
+    pub min_sigma_px: f64
+    pub max_sigma_px: f64
+}
+
+pub fn SpotFinderConfig.default() -> SpotFinderConfig {
+    SpotFinderConfig {
+        snr_threshold: 6.0f32,
+        beam_mask_radius_px: 12.0,
+        min_pixels: 3u64,
+        max_pixels: 400u64,
+        roi_pad_px: 5u64,
+        min_sigma_px: 0.4,
+        max_sigma_px: 8.0,
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct DetectedSpot {
+    pub x_px: f64
+    pub y_px: f64
+    pub cov_xx: f64
+    pub cov_xy: f64
+    pub cov_yy: f64
+    pub sigma_major_px: f64
+    pub sigma_minor_px: f64
+    pub angle_rad: f64
+    pub amplitude: f64
+    pub background: f64
+    pub integrated_counts: f64
+    pub snr: f64
+    pub pixel_area: u64
+}
+
+priv fn gaussian_2d(p: [f64], x: f64, y: f64) -> f64 {
+    let b = p[0u64]
+    let a = p[1u64]
+    let x0 = p[2u64]
+    let y0 = p[3u64]
+    let sx = p[4u64]
+    let sy = p[5u64]
+    let theta = p[6u64]
+    let sc = std.f64.sin_cos(theta)
+    let st = sc.0
+    let ct = sc.1
+    let dx = x - x0
+    let dy = y - y0
+    let xp = ct * dx + st * dy
+    let yp = -st * dx + ct * dy
+    b + a * std.f64.exp(-0.5 * ((xp * xp) / (sx * sx) + (yp * yp) / (sy * sy)))
+}
+
+priv fn wrap_angle_pi(theta: f64) -> f64 {
+    let shifted = theta + bloodstone_core.FRAC_PI_2
+    let rem = shifted - bloodstone_core.PI * std.f64.floor(shifted / bloodstone_core.PI)
+    rem - bloodstone_core.FRAC_PI_2
+}
+
+pub fn find_spots_masked(
+    width: u32,
+    height: u32,
+    counts: [i32],
+    beam_center_x: f64,
+    beam_center_y: f64,
+    cfg: SpotFinderConfig,
+    analysis_mask: AnalysisMask,
+) -> (std.Vec<DetectedSpot>, RadialBackground) {
+    let bg = subtract_radial_median_masked(width, height, counts, beam_center_x, beam_center_y, analysis_mask)
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let n_px = w * h
+    if n_px == 0u64 || counts.len() < n_px {
+        return (std.Vec.new<DetectedSpot>(), bg)
+    }
+
+    let mask_r2 = cfg.beam_mask_radius_px * cfg.beam_mask_radius_px
+    let mask = std.Vec.with_capacity<bool>(n_px)
+    let visited = std.Vec.with_capacity<bool>(n_px)
+    for y in 0..h {
+        let dy = y.to_f64() - beam_center_y
+        let row = y * w
+        for x in 0..w {
+            visited.push(false)
+            let dx = x.to_f64() - beam_center_x
+            let idx = row + x
+            if dx * dx + dy * dy < mask_r2 || !analysis_mask.allows(x.to_u32(), y.to_u32(), width, height) {
+                mask.push(false)
+            } else if counts[idx] >= 0i32 && bg.residual[idx] > cfg.snr_threshold * bg.radial_noise[idx] {
+                mask.push(true)
+            } else {
+                mask.push(false)
+            }
+        }
+    }
+
+    let spots = std.Vec.new<DetectedSpot>()
+    let queue_x = std.Vec.new<u64>()
+    let queue_y = std.Vec.new<u64>()
+
+    for start_y in 0..h {
+        for start_x in 0..w {
+            let start = start_y * w + start_x
+            if !mask[start] || visited[start] {
+                continue
+            }
+
+            visited[start] = true
+            queue_x.clear()
+            queue_y.clear()
+            queue_x.push(start_x)
+            queue_y.push(start_y)
+            let qhead = 0u64
+            let area = 0u64
+            let min_x = start_x
+            let max_x = start_x
+            let min_y = start_y
+            let max_y = start_y
+
+            while qhead < queue_x.len() {
+                let px = queue_x[qhead]
+                let py = queue_y[qhead]
+                qhead = qhead + 1u64
+                area = area + 1u64
+                if px < min_x { min_x = px }
+                if px > max_x { max_x = px }
+                if py < min_y { min_y = py }
+                if py > max_y { max_y = py }
+
+                let ny0 = if py > 0u64 { py - 1u64 } else { 0u64 }
+                let ny1 = if py + 1u64 < h { py + 1u64 } else { h - 1u64 }
+                let nx0 = if px > 0u64 { px - 1u64 } else { 0u64 }
+                let nx1 = if px + 1u64 < w { px + 1u64 } else { w - 1u64 }
+                for ny in ny0..=ny1 {
+                    let nrow = ny * w
+                    for nx in nx0..=nx1 {
+                        let nidx = nrow + nx
+                        if mask[nidx] && !visited[nidx] {
+                            visited[nidx] = true
+                            queue_x.push(nx)
+                            queue_y.push(ny)
+                        }
+                    }
+                }
+            }
+
+            if area < cfg.min_pixels || area > cfg.max_pixels {
+                continue
+            }
+
+            let rx0 = if min_x > cfg.roi_pad_px { min_x - cfg.roi_pad_px } else { 0u64 }
+            let rx1 = if max_x + cfg.roi_pad_px < w { max_x + cfg.roi_pad_px } else { w - 1u64 }
+            let ry0 = if min_y > cfg.roi_pad_px { min_y - cfg.roi_pad_px } else { 0u64 }
+            let ry1 = if max_y + cfg.roi_pad_px < h { max_y + cfg.roi_pad_px } else { h - 1u64 }
+
+            let xs = std.Vec.new<f64>()
+            let ys = std.Vec.new<f64>()
+            let zs = std.Vec.new<f64>()
+            let ws = std.Vec.new<f64>()
+            let max_res = -1.0e300
+            let max_snr = 0.0
+            let integrated = 0.0
+            let w_sum = 0.0
+            let wx = 0.0
+            let wy = 0.0
+
+            for y in ry0..=ry1 {
+                let dy_b = y.to_f64() - beam_center_y
+                let row = y * w
+                for x in rx0..=rx1 {
+                    let dx_b = x.to_f64() - beam_center_x
+                    if dx_b * dx_b + dy_b * dy_b < mask_r2
+                        || !analysis_mask.allows(x.to_u32(), y.to_u32(), width, height)
+                    {
+                        continue
+                    }
+                    let idx = row + x
+                    let raw = counts[idx]
+                    if raw < 0i32 {
+                        continue
+                    }
+                    let res = bg.residual[idx].to_f64()
+                    let noise = bg.radial_noise[idx].to_f64()
+                    let inv_sig = 1.0 / std.f64.sqrt(bloodstone_core.max_f64(raw.to_f64(), 1.0))
+
+                    xs.push(x.to_f64())
+                    ys.push(y.to_f64())
+                    zs.push(res)
+                    ws.push(inv_sig)
+
+                    if res > max_res { max_res = res }
+                    let local_snr = res / bloodstone_core.max_f64(noise, 1.0)
+                    if local_snr > max_snr { max_snr = local_snr }
+                    if res > 0.0 {
+                        integrated = integrated + res
+                        w_sum = w_sum + res
+                        wx = wx + res * x.to_f64()
+                        wy = wy + res * y.to_f64()
+                    }
+                }
+            }
+
+            if xs.len() < 7u64 || w_sum <= 0.0 || max_res <= 0.0 {
+                continue
+            }
+
+            let x0 = bloodstone_core.clamp_f64(wx / w_sum, rx0.to_f64(), rx1.to_f64())
+            let y0 = bloodstone_core.clamp_f64(wy / w_sum, ry0.to_f64(), ry1.to_f64())
+
+            let cxx = 0.0
+            let cyy = 0.0
+            let cxy = 0.0
+            for k in 0..xs.len() {
+                let z = zs[k]
+                if z > 0.0 {
+                    let dx = xs[k] - x0
+                    let dy = ys[k] - y0
+                    cxx = cxx + z * dx * dx
+                    cyy = cyy + z * dy * dy
+                    cxy = cxy + z * dx * dy
+                }
+            }
+            cxx = cxx / w_sum
+            cyy = cyy / w_sum
+            cxy = cxy / w_sum
+
+            let trace = cxx + cyy
+            let diff = cxx - cyy
+            let disc = std.f64.sqrt(diff * diff + 4.0 * cxy * cxy)
+            let min_s2 = cfg.min_sigma_px * cfg.min_sigma_px
+            let eig1 = bloodstone_core.max_f64(0.5 * (trace + disc), min_s2)
+            let eig2 = bloodstone_core.max_f64(0.5 * (trace - disc), min_s2)
+            let sx0 = bloodstone_core.clamp_f64(std.f64.sqrt(eig1), cfg.min_sigma_px, cfg.max_sigma_px)
+            let sy0 = bloodstone_core.clamp_f64(std.f64.sqrt(eig2), cfg.min_sigma_px, cfg.max_sigma_px)
+            let theta0 = bloodstone_core.clamp_f64(0.5 * std.f64.atan2(2.0 * cxy, diff), -bloodstone_core.FRAC_PI_2, bloodstone_core.FRAC_PI_2)
+
+            let b_lo = -500.0
+            let b_hi = max_res * 0.5 + 10.0
+            let a_lo = 1.0
+            let a_hi = max_res * 2.5 + 10.0
+
+            let p0 = [
+                bloodstone_core.clamp_f64(0.0, b_lo, b_hi),
+                bloodstone_core.clamp_f64(max_res, a_lo, a_hi),
+                x0, y0, sx0, sy0, theta0,
+            ]
+            let lower = [b_lo, a_lo, rx0.to_f64(), ry0.to_f64(), cfg.min_sigma_px, cfg.min_sigma_px, -bloodstone_core.FRAC_PI_2]
+            let upper = [b_hi, a_hi, rx1.to_f64(), ry1.to_f64(), cfg.max_sigma_px, cfg.max_sigma_px, bloodstone_core.FRAC_PI_2]
+
+            let xsv = xs.view_of()
+            let ysv = ys.view_of()
+            let zsv = zs.view_of()
+            let wsv = ws.view_of()
+            let lm = levenberg_marquardt(
+                p0,
+                lower,
+                upper,
+                |p: [f64]| -> std.Vec<f64> {
+                    let n_pts = xsv.len()
+                    let r = std.Vec.with_capacity<f64>(n_pts)
+                    for i in 0..n_pts {
+                        r.push((gaussian_2d(p, xsv[i], ysv[i]) - zsv[i]) * wsv[i])
+                    }
+                    r
+                },
+                LmConfig.default(),
+            )
+
+            let sx = lm.x[4u64]
+            let sy = lm.x[5u64]
+            let theta = lm.x[6u64]
+            if sy > sx {
+                let tmp = sx
+                sx = sy
+                sy = tmp
+                theta = theta + bloodstone_core.FRAC_PI_2
+            }
+            theta = wrap_angle_pi(theta)
+
+            let cov_xx = bloodstone_core.max_f64(lm.covariance.get(2u64, 2u64), 1.0e-4)
+            let cov_yy = bloodstone_core.max_f64(lm.covariance.get(3u64, 3u64), 1.0e-4)
+            let cov_xy_raw = 0.5 * (lm.covariance.get(2u64, 3u64) + lm.covariance.get(3u64, 2u64))
+            let max_xy = 0.99 * std.f64.sqrt(cov_xx * cov_yy)
+            let cov_xy = bloodstone_core.clamp_f64(cov_xy_raw, -max_xy, max_xy)
+
+            let cx_fit = lm.x[2u64]
+            let cy_fit = lm.x[3u64]
+            if cx_fit < 0.0 || cy_fit < 0.0
+                || !analysis_mask.allows(std.f64.floor(cx_fit).to_u64().to_u32(), std.f64.floor(cy_fit).to_u64().to_u32(), width, height)
+            {
+                continue
+            }
+
+            spots.push(DetectedSpot {
+                x_px: cx_fit,
+                y_px: cy_fit,
+                cov_xx: cov_xx,
+                cov_xy: cov_xy,
+                cov_yy: cov_yy,
+                sigma_major_px: sx,
+                sigma_minor_px: sy,
+                angle_rad: theta,
+                amplitude: lm.x[1u64],
+                background: lm.x[0u64],
+                integrated_counts: integrated,
+                snr: max_snr,
+                pixel_area: area,
+            })
+        }
+    }
+
+    spots.sort_by(|a: DetectedSpot, b: DetectedSpot| -> std.Ordering {
+        if a.snr > b.snr { .Less } else if a.snr < b.snr { .Greater } else { .Equal }
+    })
+    (spots, bg)
+}
+
+pub fn find_spots(
+    width: u32,
+    height: u32,
+    counts: [i32],
+    beam_center_x: f64,
+    beam_center_y: f64,
+    cfg: SpotFinderConfig,
+) -> (std.Vec<DetectedSpot>, RadialBackground) {
+    find_spots_masked(width, height, counts, beam_center_x, beam_center_y, cfg, AnalysisMask.default())
+}

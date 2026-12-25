@@ -1,0 +1,371 @@
+namespace bloodstone_hardware
+
+priv const CAN_BYTE: u8 = 24u8
+
+@derive(Eq)
+pub struct CamsetupStatus {
+    pub camera_name: str
+    pub camera_state: str
+    pub exposure_time: str
+    pub time_left: str
+    pub shutter: str
+    pub target_file: str
+    pub last_image: str
+    pub last_completed: str
+    pub raw_text: str
+}
+
+pub fn CamsetupStatus.compact_summary(st: CamsetupStatus) -> str {
+    let name = if st.camera_name.len() == 0u64 { "Pilatus 100K" } else { st.camera_name }
+    let state = if st.camera_state.len() == 0u64 { "OK" } else { st.camera_state }
+    let exp = if st.exposure_time.len() == 0u64 { "-" } else { st.exposure_time }
+    "$name · $state · expt $exp s"
+}
+
+priv fn str_contains_byte(s: str, target: u8) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn str_contains_sub(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if hay.len() < needle.len() { return false }
+    let lim = hay.len() - needle.len()
+    for i in 0..=lim {
+        let ok = for j in 0..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    let n = if end > start { end - start } else { 0u64 }
+    let out = std.Vec.with_capacity<u8>(n)
+    for i in start..end { out.push(s.byte(i)) }
+    match try std.text.from_utf8(out) { .Ok(t) => t, .Err(_) => "" }
+}
+
+priv fn path_basename(p: str) -> str {
+    let len = p.len()
+    if len == 0u64 { return "" }
+    let last_sep = len
+    for i in 0..len {
+        let b = p.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = i
+        }
+    }
+    if last_sep < len {
+        slice_str(p, last_sep + 1u64, len)
+    } else {
+        p.clone()
+    }
+}
+
+priv fn split_lines(s: str) -> std.Vec<str> {
+    let out = std.Vec.new<str>()
+    let len = s.len()
+    let i = 0u64
+    while i < len {
+        let start = i
+        while i < len && s.byte(i) != 10u8 {
+            i = i + 1u64
+        }
+        let end = i
+        if end > start && s.byte(end - 1u64) == 13u8 {
+            end = end - 1u64
+        }
+        out.push(slice_str(s, start, end))
+        if i < len { i = i + 1u64 }
+    }
+    out
+}
+
+pub fn parse_camsetup(reply: str) -> CamsetupStatus {
+    let lines = split_lines(reply)
+    let lv = lines.view_of()
+    let n = lv.len()
+
+    let camera_name = ""
+    let camera_state = ""
+    let exposure_time = ""
+    let time_left = ""
+    let shutter = ""
+    let target_file = ""
+    let last_image = ""
+    let last_completed = ""
+
+    let i = 0u64
+    while i < n {
+        let line = std.text.trim(lv[i])
+        let colon = line.len()
+        for j in 0..line.len() {
+            if line.byte(j) == 58u8 {
+                colon = j
+                break
+            }
+        }
+        if colon < line.len() {
+            let key = std.text.trim(slice_str(line, 0u64, colon))
+            let val = std.text.trim(slice_str(line, colon + 1u64, line.len()))
+            if val.len() == 0u64 && i + 1u64 < n && !str_contains_byte(lv[i + 1u64], 58u8) {
+                i = i + 1u64
+                val = std.text.trim(lv[i])
+            }
+            if key == "Camera name" { camera_name = val }
+            else if key == "Camera state" { camera_state = val }
+            else if key == "Exposure time" { exposure_time = val }
+            else if key == "Time left" { time_left = val }
+            else if key == "Shutter is" { shutter = val }
+            else if key == "Target file" { target_file = path_basename(val) }
+            else if key == "Last image" { last_image = path_basename(val) }
+            else if key == "Last completed image" { last_completed = path_basename(val) }
+        }
+        i = i + 1u64
+    }
+
+    CamsetupStatus {
+        camera_name: camera_name,
+        camera_state: camera_state,
+        exposure_time: exposure_time,
+        time_left: time_left,
+        shutter: shutter,
+        target_file: target_file,
+        last_image: last_image,
+        last_completed: last_completed,
+        raw_text: reply.clone(),
+    }
+}
+
+priv fn join_path(dir: str, leaf: str) -> str {
+    if dir.len() == 0u64 {
+        leaf.clone()
+    } else if dir.byte(dir.len() - 1u64) == 47u8 {
+        "${dir}${leaf}"
+    } else {
+        "${dir}/${leaf}"
+    }
+}
+
+priv fn format_fixed_3(v: f64) -> str {
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    let scaled = std.f64.round(a * 1000.0).to_u64()
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    let fstr = if frac < 10u64 {
+        "00$frac"
+    } else if frac < 100u64 {
+        "0$frac"
+    } else {
+        "$frac"
+    }
+    if neg { "-$whole.$fstr" } else { "$whole.$fstr" }
+}
+
+// Live Pilatus 100K detector over zero-FFI std.sys.Net + std.sys.Fs + std.sys.Clock.
+pub struct PilatusCamserver {
+    pub fd: Option<std.os.Fd>
+    pub host: str
+    pub port: u16
+    pub nfs_mount_dir: str
+    pub timeout_pad_s: f64
+    pub threshold_kev: f64
+    pub frame_seq: u64
+}
+
+pub fn PilatusCamserver.connect(config: RigConfig) -> Result<PilatusCamserver, HardwareError> needs { std.sys.Net } {
+    let ip = match try std.sys.Ipv4Addr.parse(config.pilatus_host) {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Io("invalid Pilatus IPv4 host: ${config.pilatus_host}"))
+    }
+    let addr = std.sys.SocketAddr.V4 { ip: ip, port: config.pilatus_port }
+    let timeout = std.os.Timespec { sec: 5i64, nsec: 0i64 }
+    let fd = match try std.sys.Net.connect(addr, .Some(timeout)) {
+        .Ok(f) => f
+        .Err(_) => return .Err(.Io("failed to connect to Pilatus camserver at ${config.pilatus_host}:${config.pilatus_port}"))
+    }
+    let det = PilatusCamserver {
+        fd: .Some(move fd),
+        host: config.pilatus_host.clone(),
+        port: config.pilatus_port,
+        nfs_mount_dir: config.nfs_mount_dir.clone(),
+        timeout_pad_s: bloodstone_core.max_f64(config.pilatus_timeout_pad_s, 2.0),
+        threshold_kev: 9.5,
+        frame_seq: 1u64,
+    }
+    match det.camsetup() {
+        .Ok(_) => .Ok(move det)
+        .Err(e) => {
+            PilatusCamserver.close(move det)
+            .Err(e)
+        }
+    }
+}
+
+pub fn PilatusCamserver.close(move det: PilatusCamserver) needs { std.sys.Net } {
+    match move det.fd {
+        .Some(f) => {
+            let _ = try std.sys.Net.close(move f)
+        }
+        .None => ()
+    }
+}
+
+priv fn send_cmd_on_fd(f_val: std.os.Fd, cmd: str) -> Result<str, HardwareError> needs { std.sys.Net } {
+    let wire = std.bytes.of_str("$cmd\r\n")
+    match try std.sys.Net.send(f_val, wire.view_of()) {
+        .Ok(_) => ()
+        .Err(_) => return .Err(.Io("camserver write failed for `$cmd`"))
+    }
+
+    let reply = std.bytes.Bytes.with_capacity(256u64)
+    while true {
+        let n = match try std.sys.Net.recv_upto(f_val, mut reply, 4096u64) {
+            .Ok(k) => k
+            .Err(_) => return .Err(.Io("camserver read failed for `$cmd`"))
+        }
+        if n == 0u64 {
+            return .Err(.Io("camserver closed TCP connection unexpectedly"))
+        }
+        let rv = reply.view_of()
+        if rv.len() > 0u64 && rv[rv.len() - 1u64] == CAN_BYTE {
+            let out = std.Vec.with_capacity<u8>(rv.len() - 1u64)
+            for i in 0..(rv.len() - 1u64) {
+                let b = rv[i]
+                if b < 128u8 { out.push(b) }
+            }
+            return .Ok(match try std.text.from_utf8(out) { .Ok(s) => s, .Err(_) => "" })
+        }
+        if rv.len() > 1048576u64 {
+            return .Err(.Io("camserver reply exceeded 1 MiB without CAN terminator"))
+        }
+    }
+    .Err(.Io("unreachable"))
+}
+
+pub fn PilatusCamserver.send_command(mut det: PilatusCamserver, cmd: str) -> Result<str, HardwareError> needs { std.sys.Net } {
+    match det.fd {
+        .Some(f) => send_cmd_on_fd(f, cmd)
+        .None => .Err(.NotConnected)
+    }
+}
+
+pub fn PilatusCamserver.camsetup(mut det: PilatusCamserver) -> Result<CamsetupStatus, HardwareError> needs { std.sys.Net } {
+    match det.send_command("camsetup") {
+        .Ok(raw) => .Ok(parse_camsetup(raw))
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn PilatusCamserver.set_threshold_kev(mut det: PilatusCamserver, kev: f64) -> Result<(), HardwareError> needs { std.sys.Net } {
+    if !std.f64.is_finite(kev) || kev <= 0.0 {
+        return .Err(.Io("invalid threshold energy"))
+    }
+    let ev = std.f64.round(kev * 1000.0).to_u64()
+    let rep = match det.send_command("setthreshold $ev") {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if str_contains_sub(rep, "ERR") {
+        return .Err(.Io("camserver rejected setthreshold $ev: $rep"))
+    }
+    det.threshold_kev = kev
+    .Ok(())
+}
+
+pub fn PilatusCamserver.abort_exposure(mut det: PilatusCamserver) -> Result<(), HardwareError> needs { std.sys.Net } {
+    let _ = match det.send_command("k") {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    .Ok(())
+}
+
+pub fn PilatusCamserver.acquire_frame(
+    mut det: PilatusCamserver,
+    exposure_s: f64,
+) -> Result<AcquiredFrame, HardwareError> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    if !std.f64.is_finite(exposure_s) || exposure_s <= 0.0 {
+        return .Err(.Io("invalid exposure time"))
+    }
+    let dir_exists = match try std.sys.Fs.exists(det.nfs_mount_dir) {
+        .Ok(b) => b
+        .Err(_) => false
+    }
+    if !dir_exists {
+        return .Err(.Io("Pilatus NFS mount directory not found: ${det.nfs_mount_dir}"))
+    }
+    let expt_s = format_fixed_3(exposure_s)
+    let expt_rep = match det.send_command("expt $expt_s") {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if str_contains_sub(expt_rep, "ERR") {
+        return .Err(.Io("camserver rejected expt: $expt_rep"))
+    }
+
+    let now_ns = std.sys.Clock.now()
+    let seq = det.frame_seq
+    det.frame_seq = det.frame_seq + 1u64
+    let filename = "pilatus2_${now_ns}_${seq}.tif"
+    let expo_rep = match det.send_command("expo nfs/$filename") {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if str_contains_sub(expo_rep, "ERR") {
+        return .Err(.Io("camserver rejected expo nfs/$filename: $expo_rep"))
+    }
+
+    let path = join_path(det.nfs_mount_dir, filename)
+    let timeout_s = bloodstone_core.max_f64(exposure_s + det.timeout_pad_s, 3.0)
+    let deadline_ns = std.sys.Clock.now() + (timeout_s * 1.0e9).to_u64()
+    let last_size: Option<u64> = .None
+
+    while std.sys.Clock.now() < deadline_ns {
+        match try std.sys.Fs.stat(path) {
+            .Ok(meta) => {
+                let sz = meta.len
+                let stable = match last_size {
+                    .Some(prev) => prev == sz && sz > 0u64
+                    .None => false
+                }
+                if stable {
+                    match read_pilatus_tiff(path) {
+                        .Ok(tf) => {
+                            let fr = tf.frame
+                            let final_exp = if fr.exposure_s > 0.0 { fr.exposure_s } else { exposure_s }
+                            let final_thr = if fr.threshold_kev > 0.0 { fr.threshold_kev } else { det.threshold_kev }
+                            return .Ok(AcquiredFrame { exposure_s: final_exp, threshold_kev: final_thr, ..fr })
+                        }
+                        .Err(_) => ()
+                    }
+                }
+                last_size = .Some(sz)
+            }
+            .Err(_) => {
+                last_size = .None
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(40i64))
+    }
+
+    .Err(.Io("timed out waiting for Pilatus NFS image $path"))
+}
+
+pub fn PilatusCamserver.status_summary(mut det: PilatusCamserver) -> Result<str, HardwareError> needs { std.sys.Net } {
+    match det.camsetup() {
+        .Ok(st) => .Ok(st.compact_summary())
+        .Err(e) => .Err(e)
+    }
+}

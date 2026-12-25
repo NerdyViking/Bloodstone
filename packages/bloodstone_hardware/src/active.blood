@@ -1,0 +1,330 @@
+namespace bloodstone_hardware
+
+pub struct LiveBeamline {
+    pub config: RigConfig
+    pub motion: Option<ZaberAsciiChain>
+    pub detector: Option<PilatusCamserver>
+}
+
+pub fn LiveBeamline.disconnected(config: RigConfig) -> LiveBeamline {
+    LiveBeamline { config: config.clone(), motion: .None, detector: .None }
+}
+
+pub fn LiveBeamline.connect_pilatus(mut live: LiveBeamline) -> Result<str, HardwareError> needs { std.sys.Net } {
+    let det = match PilatusCamserver.connect(live.config.clone()) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(e)
+    }
+    let summary = match det.status_summary() {
+        .Ok(s) => s
+        .Err(e) => {
+            PilatusCamserver.close(move det)
+            return .Err(e)
+        }
+    }
+    match move live.detector {
+        .Some(old) => PilatusCamserver.close(move old)
+        .None => ()
+    }
+    live.detector = .Some(move det)
+    .Ok(summary)
+}
+
+pub fn LiveBeamline.disconnect_pilatus(mut live: LiveBeamline) needs { std.sys.Net } {
+    match move live.detector {
+        .Some(d) => PilatusCamserver.close(move d)
+        .None => ()
+    }
+    live.detector = .None
+}
+
+pub fn LiveBeamline.connect_zaber(mut live: LiveBeamline) -> Result<std.Vec<ZaberAxisInfo>, HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    let chain = match ZaberAsciiChain.connect_serial(live.config.clone()) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(e)
+    }
+    let info = chain.axes.clone()
+    live.motion = .Some(move chain)
+    .Ok(info)
+}
+
+pub fn LiveBeamline.disconnect_zaber(mut live: LiveBeamline) needs { std.sys.Fs, std.sys.Process } {
+    match move live.motion {
+        .Some(m) => { let _ = m.stop_all() }
+        .None => ()
+    }
+    live.motion = .None
+}
+
+pub fn LiveBeamline.pose(mut live: LiveBeamline) -> Result<StagePose, HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    match move live.motion {
+        .Some(m) => {
+            let r = m.pose()
+            live.motion = .Some(move m)
+            r
+        }
+        .None => {
+            live.motion = .None
+            .Err(.NotConnected)
+        }
+    }
+}
+
+pub fn LiveBeamline.move_absolute(mut live: LiveBeamline, axis: Axis, target: f64) -> Result<(), HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    match move live.motion {
+        .Some(m) => {
+            let r = m.move_absolute(axis, target)
+            live.motion = .Some(move m)
+            r
+        }
+        .None => {
+            live.motion = .None
+            .Err(.NotConnected)
+        }
+    }
+}
+
+pub fn LiveBeamline.move_relative(mut live: LiveBeamline, axis: Axis, delta: f64) -> Result<(), HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    match move live.motion {
+        .Some(m) => {
+            let r = m.move_relative(axis, delta)
+            live.motion = .Some(move m)
+            r
+        }
+        .None => {
+            live.motion = .None
+            .Err(.NotConnected)
+        }
+    }
+}
+
+pub fn LiveBeamline.home_axis(mut live: LiveBeamline, axis: Axis) -> Result<(), HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    match move live.motion {
+        .Some(m) => {
+            let r = m.home_axis(axis)
+            live.motion = .Some(move m)
+            r
+        }
+        .None => {
+            live.motion = .None
+            .Err(.NotConnected)
+        }
+    }
+}
+
+pub fn LiveBeamline.set_position_zero(mut live: LiveBeamline, axis: Axis) -> Result<(), HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    match move live.motion {
+        .Some(m) => {
+            let r = m.set_position_zero(axis)
+            live.motion = .Some(move m)
+            r
+        }
+        .None => {
+            live.motion = .None
+            .Err(.NotConnected)
+        }
+    }
+}
+
+pub fn LiveBeamline.stop_all(mut live: LiveBeamline) -> Result<(), HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    match move live.motion {
+        .Some(m) => {
+            let r = m.stop_all()
+            live.motion = .Some(move m)
+            r
+        }
+        .None => {
+            live.motion = .None
+            .Ok(())
+        }
+    }
+}
+
+pub fn LiveBeamline.set_threshold_kev(mut live: LiveBeamline, kev: f64) -> Result<(), HardwareError> needs { std.sys.Net } {
+    match move live.detector {
+        .Some(d) => {
+            let r = d.set_threshold_kev(kev)
+            live.detector = .Some(move d)
+            r
+        }
+        .None => {
+            live.detector = .None
+            .Err(.NotConnected)
+        }
+    }
+}
+
+pub fn LiveBeamline.acquire_frame(mut live: LiveBeamline, exposure_s: f64) -> Result<AcquiredFrame, HardwareError> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    match move live.detector {
+        .Some(d) => {
+            let r = d.acquire_frame(exposure_s)
+            live.detector = .Some(move d)
+            r
+        }
+        .None => {
+            live.detector = .None
+            .Err(.NotConnected)
+        }
+    }
+}
+
+pub enum ActiveRig {
+    Simulated(VirtualBeamline)
+    Live(LiveBeamline)
+}
+
+pub fn ActiveRig.is_live(rig: ActiveRig) -> bool {
+    match rig {
+        .Live(_) => true
+        .Simulated(_) => false
+    }
+}
+
+pub fn ActiveRig.pose(mut rig: ActiveRig) -> Result<StagePose, HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    match move rig {
+        .Simulated(s) => {
+            let r = s.pose()
+            rig = .Simulated(move s)
+            r
+        }
+        .Live(l) => {
+            let r = l.pose()
+            rig = .Live(move l)
+            r
+        }
+    }
+}
+
+pub fn ActiveRig.move_absolute(mut rig: ActiveRig, axis: Axis, target: f64) -> Result<(), HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    match move rig {
+        .Simulated(s) => {
+            let r = s.move_absolute(axis, target)
+            rig = .Simulated(move s)
+            r
+        }
+        .Live(l) => {
+            let r = l.move_absolute(axis, target)
+            rig = .Live(move l)
+            r
+        }
+    }
+}
+
+pub fn ActiveRig.move_relative(mut rig: ActiveRig, axis: Axis, delta: f64) -> Result<(), HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    match move rig {
+        .Simulated(s) => {
+            let r = s.move_relative(axis, delta)
+            rig = .Simulated(move s)
+            r
+        }
+        .Live(l) => {
+            let r = l.move_relative(axis, delta)
+            rig = .Live(move l)
+            r
+        }
+    }
+}
+
+pub fn ActiveRig.home_axis(mut rig: ActiveRig, axis: Axis) -> Result<(), HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    match move rig {
+        .Simulated(s) => {
+            let r = s.home_axis(axis)
+            rig = .Simulated(move s)
+            r
+        }
+        .Live(l) => {
+            let r = l.home_axis(axis)
+            rig = .Live(move l)
+            r
+        }
+    }
+}
+
+pub fn ActiveRig.set_position_zero(mut rig: ActiveRig, axis: Axis) -> Result<(), HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    match move rig {
+        .Simulated(s) => {
+            let r = s.set_position_zero(axis)
+            rig = .Simulated(move s)
+            r
+        }
+        .Live(l) => {
+            let r = l.set_position_zero(axis)
+            rig = .Live(move l)
+            r
+        }
+    }
+}
+
+pub fn ActiveRig.stop_all(mut rig: ActiveRig) -> Result<(), HardwareError> needs { std.sys.Fs, std.sys.Process } {
+    match move rig {
+        .Simulated(s) => {
+            let r = s.stop_all()
+            rig = .Simulated(move s)
+            r
+        }
+        .Live(l) => {
+            let r = l.stop_all()
+            rig = .Live(move l)
+            r
+        }
+    }
+}
+
+pub fn ActiveRig.set_threshold_kev(mut rig: ActiveRig, kev: f64) -> Result<(), HardwareError> needs { std.sys.Net } {
+    match move rig {
+        .Simulated(s) => {
+            let r = s.set_threshold_kev(kev)
+            rig = .Simulated(move s)
+            r
+        }
+        .Live(l) => {
+            let r = l.set_threshold_kev(kev)
+            rig = .Live(move l)
+            r
+        }
+    }
+}
+
+pub fn ActiveRig.acquire_frame(
+    mut rig: ActiveRig,
+    exposure_s: f64,
+) -> Result<AcquiredFrame, HardwareError> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    match move rig {
+        .Simulated(s) => {
+            let r = s.acquire_frame(exposure_s)
+            rig = .Simulated(move s)
+            r
+        }
+        .Live(l) => {
+            let r = l.acquire_frame(exposure_s)
+            rig = .Live(move l)
+            r
+        }
+    }
+}
+
+pub fn ActiveRig.dimensions(rig: ActiveRig) -> (u32, u32) {
+    match rig {
+        .Simulated(s) => s.dimensions()
+        .Live(_) => (487u32, 195u32)
+    }
+}
+
+pub fn LiveBeamline.close(move l: LiveBeamline) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
+    let LiveBeamline { config: _, motion, detector } = move l
+    match move motion {
+        .Some(m) => { let _ = m.stop_all() }
+        .None => ()
+    }
+    match move detector {
+        .Some(d) => PilatusCamserver.close(move d)
+        .None => ()
+    }
+}
+
+pub fn ActiveRig.close(move rig: ActiveRig) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
+    match move rig {
+        .Simulated(_) => ()
+        .Live(l) => LiveBeamline.close(move l)
+    }
+}

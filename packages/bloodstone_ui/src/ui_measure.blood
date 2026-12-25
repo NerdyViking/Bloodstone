@@ -1,0 +1,488 @@
+namespace bloodstone_ui
+
+priv fn draw_tab_live(s: AppState, mut v: ui.View<AppMsg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_card_bg())
+        border: .Some(col_border())
+        border_w: 1.0f32
+        radius: 8.0f32
+        pad: ui.Insets.all(10.0f32)
+    })
+    let mono_st = v.style(ui.Style { color: .Some(col_cyan()), font: font_mono() })
+    let muted_st = v.style(ui.Style { color: .Some(col_muted()), font: font_caption() })
+    let btn_pri = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0f32, disabled: false, fill: false }
+    let btn_sec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0f32, disabled: false, fill: false }
+    let btn_danger = ui.kit.ButtonStyle { kind: .Danger, size: .Sm, radius: 6.0f32, disabled: false, fill: false }
+
+    // Acquisition card
+    v.col("acq_card", ui.Box { w: .Fill, gap: 8.0f32, style: card_st }) { mut v =>
+        draw_section_label(mut v, "acq_h", "Detector Acquisition")
+        v.row("exp_row", ui.Box { w: .Fill, gap: 6.0f32, align: .Center }) { mut v =>
+            v.text("exp_l", "Exposure: ${fmt_fixed(s.exposure_s, 1u64)} s", mono_st)
+            v.spacer("exp_sp", .Fill, .Hug)
+            ui.kit.button(mut v, "exp_m", "-0.5s", btn_sec, .Dark, .AdjustExposure(-0.5))
+            ui.kit.button(mut v, "exp_p", "+0.5s", btn_sec, .Dark, .AdjustExposure(0.5))
+        }
+        v.row("thr_row", ui.Box { w: .Fill, gap: 6.0f32, align: .Center }) { mut v =>
+            v.text("thr_l", "Threshold: ${fmt_fixed(s.threshold_kev, 1u64)} keV", mono_st)
+            v.spacer("thr_sp", .Fill, .Hug)
+            ui.kit.button(mut v, "thr_m", "-0.5", btn_sec, .Dark, .AdjustThreshold(-0.5))
+            ui.kit.button(mut v, "thr_p", "+0.5", btn_sec, .Dark, .AdjustThreshold(0.5))
+        }
+        v.row("snap_row", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+            ui.kit.button(mut v, "btn_snap", "Snap Exposure", btn_pri, .Dark, .SnapExposure)
+            let live_lbl = if s.live_integrating { "Pause Live" } else { "Live Integrate" }
+            ui.kit.button(mut v, "btn_live", live_lbl, btn_sec, .Dark, .ToggleLiveIntegrate)
+            ui.kit.button(mut v, "btn_clr_acc", "Clear", btn_sec, .Dark, .ClearAccumulation)
+        }
+        if s.live_integrating || s.accumulator.n_frames > 0u64 {
+            v.text("acc_st", "Accumulated: ${s.accumulator.n_frames} frames · ${fmt_fixed(s.accumulator.total_exposure_s, 1u64)} s", muted_st)
+        }
+    }
+
+    // 5-Axis Zaber Stage Jog card
+    v.col("jog_card", ui.Box { w: .Fill, gap: 6.0f32, style: card_st }) { mut v =>
+        v.row("jog_h", ui.Box { w: .Fill, align: .Center }) { mut v =>
+            draw_section_label(mut v, "jh_l", "5-Axis Zaber Goniometer")
+            v.spacer("jh_sp", .Fill, .Hug)
+            ui.kit.button(mut v, "btn_stop", "STOP", btn_danger, .Dark, .StopAllMotion)
+        }
+        let axes = [bloodstone_hardware.Axis.X, bloodstone_hardware.Axis.Y, bloodstone_hardware.Axis.Az, bloodstone_hardware.Axis.Tip, bloodstone_hardware.Axis.Tilt]
+        let steps: [f64] = [1.0, 1.0, 5.0, 0.5, 0.5]
+        for i in 0..5 {
+            let ax = axes[i]
+            let st = steps[i]
+            let pos = s.current_pose.get(ax)
+            let home_ok = i >= s.rig_config.zaber_home_enabled.len() || s.rig_config.zaber_home_enabled[i]
+            v.row_ix(i, ui.Box { w: .Fill, gap: 4.0f32, align: .Center }) { mut v =>
+                v.text("lbl", "${ax.label()}: ${fmt_signed(pos, 2u64)} ${ax.unit()}", mono_st)
+                v.spacer("ax_sp", .Fill, .Hug)
+                ui.kit.button(mut v, "jm", "-", btn_sec, .Dark, .JogAxis(ax, -st))
+                ui.kit.button(mut v, "jp", "+", btn_sec, .Dark, .JogAxis(ax, st))
+                if home_ok {
+                    ui.kit.button(mut v, "jh", "Home", btn_sec, .Dark, .HomeAxis(ax))
+                } else {
+                    ui.kit.button(mut v, "jz", "Zero", btn_sec, .Dark, .ZeroAxisHere(ax))
+                }
+            }
+        }
+        v.row("stage_extra", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+            ui.kit.button(mut v, "btn_mv_slot", "Move to ${s.selected_coord.id()}", btn_sec, .Dark, .MoveToSelectedSlot)
+            ui.kit.button(mut v, "btn_center", "Center Pose", btn_sec, .Dark, .MoveToCenter)
+        }
+    }
+}
+
+priv fn draw_tab_sweep(s: AppState, mut v: ui.View<AppMsg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_card_bg())
+        border: .Some(col_border())
+        border_w: 1.0f32
+        radius: 8.0f32
+        pad: ui.Insets.all(10.0f32)
+    })
+    let muted_st = v.style(ui.Style { color: .Some(col_muted()), font: font_caption() })
+    let mono_st = v.style(ui.Style { color: .Some(col_cyan()), font: font_mono() })
+    let btn_pri = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0f32, disabled: false, fill: false }
+    let btn_sec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0f32, disabled: false, fill: false }
+
+    v.col("sw_cfg", ui.Box { w: .Fill, gap: 8.0f32, style: card_st }) { mut v =>
+        draw_section_label(mut v, "sw_h", "Automated Sweep Recipe")
+        v.row("sw_pre", ui.Box { w: .Fill, gap: 4.0f32 }) { mut v =>
+            ui.kit.button(mut v, "p0", "4x Az", if s.sweep_preset_idx == 0u64 { btn_pri } else { btn_sec }, .Dark, .SelectSweepPreset(0u64))
+            ui.kit.button(mut v, "p1", "Tip +-2", if s.sweep_preset_idx == 1u64 { btn_pri } else { btn_sec }, .Dark, .SelectSweepPreset(1u64))
+            ui.kit.button(mut v, "p2", "Tilt +-2", if s.sweep_preset_idx == 2u64 { btn_pri } else { btn_sec }, .Dark, .SelectSweepPreset(2u64))
+            ui.kit.button(mut v, "p3", "Snap", if s.sweep_preset_idx == 3u64 { btn_pri } else { btn_sec }, .Dark, .SelectSweepPreset(3u64))
+        }
+        let n_pts = match s.sweep_plan.points_deg() { .Ok(v) => v.len(), .Err(_) => 0u64 }
+        v.text("sw_info", "${s.sweep_plan.name} · Axis: ${s.sweep_plan.axis.label()} · $n_pts pts · ${s.sweep_plan.fit_mode.label()}", mono_st)
+        v.text("sw_slot", "Target slot: ${s.selected_coord.id()} · ${s.crystal.name} ${fmt_hkl(s.orientation.surface_hkl)}", muted_st)
+        v.row("sw_go", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+            ui.kit.button(mut v, "btn_run_sw", "Run Sweep & Fit", btn_pri, .Dark, .RunSingleSweep)
+            ui.kit.button(mut v, "btn_run_ref", "Calibrate REF", btn_sec, .Dark, .RunCalibRefSweep)
+        }
+    }
+
+    draw_fit_summary_card(s, mut v)
+}
+
+priv fn draw_tab_plate(s: AppState, mut v: ui.View<AppMsg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_card_bg())
+        border: .Some(col_border())
+        border_w: 1.0f32
+        radius: 8.0f32
+        pad: ui.Insets.all(10.0f32)
+    })
+    let mono_st = v.style(ui.Style { color: .Some(col_cyan()), font: font_mono() })
+    let muted_st = v.style(ui.Style { color: .Some(col_muted()), font: font_caption() })
+    let btn_pri = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0f32, disabled: false, fill: false }
+    let btn_sec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0f32, disabled: false, fill: false }
+
+    v.col("pl_card", ui.Box { w: .Fill, gap: 8.0f32, style: card_st }) { mut v =>
+        v.row("pl_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+            draw_section_label(mut v, "pl_h", "${s.plate.name}")
+            v.spacer("pl_sp", .Fill, .Hug)
+            ui.kit.button(mut v, "pl_edit", "Edit Plate", btn_sec, .Dark, .SetScreen(.PlateSetup))
+        }
+        let skew_d = bloodstone_core.rad_to_deg(s.plate.calibration.skew_rad)
+        let cal_txt = if s.plate.calibration.n_points >= 2u64 {
+            "Fiducials OK (${s.plate.calibration.n_points} pts · skew ${fmt_signed(skew_d, 2u64)} deg)"
+        } else {
+            "Fiducials uncalibrated (default nominal 8 mm grid)"
+        }
+        v.text("pl_cal", cal_txt, muted_st)
+
+        // Compact clickable mini-grid
+        for r in 0..s.plate.rows {
+            v.row_ix(r, ui.Box { w: .Fill, gap: 4.0f32 }) { mut v =>
+                for c in 0..s.plate.cols {
+                    let coord = bloodstone_automation.SlotCoord { row: r, col: c }
+                    let idx = match s.plate.find_slot_index(coord) { .Some(i) => i, .None => 0u64 }
+                    let slot = s.plate.slots.view_of()[idx]
+                    let is_sel = coord == s.selected_coord
+                    let bdr = if is_sel { col_cyan() }
+                              else if slot.status == .Measured || slot.status == .Calibrated { col_mint() }
+                              else if slot.status == .Failed { col_coral() }
+                              else { col_border() }
+                    let c_st = v.style(ui.Style {
+                        bg: .Some(if is_sel { col_elevated_bg() } else { col_viewport_bg() })
+                        border: .Some(bdr)
+                        border_w: if is_sel { 1.8f32 } else { 1.0f32 }
+                        radius: 6.0f32
+                        pad: ui.Insets.all(5.0f32)
+                    })
+                    v.col_ix(c, ui.Box { w: .Fill, gap: 2.0f32, style: c_st }) { mut v =>
+                        let tag = if slot.is_calibration_ref { "${coord.id()}*" } else { coord.id() }
+                        v.text("id", tag, mono_st)
+                        let sub = match slot.last_fit {
+                            .Some(lf) => "${fmt_fixed(lf.miscut_deg, 2u64)}d"
+                            .None => slot.short_label()
+                        }
+                        v.text("sub", sub, muted_st)
+                    }
+                    v.on_click(.SelectSlot(r, c))
+                }
+            }
+        }
+
+        v.row("pl_act1", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+            ui.kit.button(mut v, "b_fid", "Calibrate Fiducials", btn_sec, .Dark, .CalibrateFiducials)
+            ui.kit.button(mut v, "b_mv", "Move & Snap", btn_sec, .Dark, .MoveToSelectedSlot)
+        }
+        v.row("pl_act2", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+            ui.kit.button(mut v, "b_batch", "Run Batch (${s.plate.loaded_count()})", btn_pri, .Dark, .RunBatchSelected)
+            ui.kit.button(mut v, "b_clr_r", "Clear Slot", btn_sec, .Dark, .ClearSelectedSlotResult)
+        }
+    }
+
+    draw_fit_summary_card(s, mut v)
+}
+
+priv fn draw_tab_analyze(s: AppState, mut v: ui.View<AppMsg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_card_bg())
+        border: .Some(col_border())
+        border_w: 1.0f32
+        radius: 8.0f32
+        pad: ui.Insets.all(10.0f32)
+    })
+    let mono_st = v.style(ui.Style { color: .Some(col_cyan()), font: font_mono() })
+    let muted_st = v.style(ui.Style { color: .Some(col_muted()), font: font_caption() })
+    let btn_pri = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0f32, disabled: false, fill: false }
+    let btn_sec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0f32, disabled: false, fill: false }
+
+    v.col("an_card", ui.Box { w: .Fill, gap: 8.0f32, style: card_st }) { mut v =>
+        draw_section_label(mut v, "an_h", "Spot Detection & Fitting")
+        let n_pruned = 0u64
+        for i in 0..s.pruned_flags.len() {
+            if s.pruned_flags[i] { n_pruned = n_pruned + 1u64 }
+        }
+        v.text("an_st", "Detected: ${s.detected_spots.len()} · Pruned: $n_pruned · Matched: ${s.active_matches.len()}", mono_st)
+        if s.loaded_frames.len() > 1u64 {
+            v.row("fr_nav", ui.Box { w: .Fill, gap: 4.0f32, align: .Center }) { mut v =>
+                v.text("fr_l", "Loaded Scan (${s.active_frame_idx + 1u64}/${s.loaded_frames.len()}):", muted_st)
+                let prev = if s.active_frame_idx > 0u64 { s.active_frame_idx - 1u64 } else { 0u64 }
+                let next = if s.active_frame_idx + 1u64 < s.loaded_frames.len() { s.active_frame_idx + 1u64 } else { s.loaded_frames.len() - 1u64 }
+                ui.kit.button(mut v, "fr_p", "<", btn_sec, .Dark, .SelectFrameIndex(prev))
+                ui.kit.button(mut v, "fr_n", ">", btn_sec, .Dark, .SelectFrameIndex(next))
+            }
+        }
+        v.row("an_btns", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+            ui.kit.button(mut v, "b_det", "Detect Spots", btn_sec, .Dark, .DetectSpotsNow)
+            ui.kit.button(mut v, "b_fit", "Auto Fit", btn_pri, .Dark, .AutoFitNow)
+            ui.kit.button(mut v, "b_unp", "Restore Pruned", btn_sec, .Dark, .ClearPrunedSpots)
+        }
+        v.row("an_mask", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+            ui.kit.button(mut v, "b_clrm", "Clear ROI / Masks", btn_sec, .Dark, .ClearMask)
+            ui.kit.button(mut v, "b_open", "Load Data…", btn_sec, .Dark, .ToggleBrowserDrawer)
+        }
+    }
+
+    // Manual overlay alignment (seeded FromInitialGuess)
+    v.col("man_card", ui.Box { w: .Fill, gap: 6.0f32, style: card_st }) { mut v =>
+        draw_section_label(mut v, "man_h", "Manual Overlay Alignment (Expert)")
+        let az_d = bloodstone_core.rad_to_deg(s.orientation.azimuth_rad)
+        let mc_d = bloodstone_core.rad_to_deg(s.orientation.miscut_rad)
+        v.row("m_az", ui.Box { w: .Fill, gap: 4.0f32, align: .Center }) { mut v =>
+            v.text("l", "Az: ${fmt_fixed(az_d, 2u64)} deg", mono_st)
+            v.spacer("az_sp", .Fill, .Hug)
+            ui.kit.button(mut v, "am5", "-5", btn_sec, .Dark, .NudgeManualAz(-5.0))
+            ui.kit.button(mut v, "am1", "-1", btn_sec, .Dark, .NudgeManualAz(-1.0))
+            ui.kit.button(mut v, "ap1", "+1", btn_sec, .Dark, .NudgeManualAz(1.0))
+            ui.kit.button(mut v, "ap5", "+5", btn_sec, .Dark, .NudgeManualAz(5.0))
+        }
+        v.row("m_mc", ui.Box { w: .Fill, gap: 4.0f32, align: .Center }) { mut v =>
+            v.text("l", "Miscut: ${fmt_fixed(mc_d, 2u64)} deg", mono_st)
+            v.spacer("mc_sp", .Fill, .Hug)
+            ui.kit.button(mut v, "mm", "-0.2", btn_sec, .Dark, .NudgeManualMiscut(-0.2))
+            ui.kit.button(mut v, "mp", "+0.2", btn_sec, .Dark, .NudgeManualMiscut(0.2))
+            ui.kit.button(mut v, "maz", "+15 az", btn_sec, .Dark, .NudgeManualMiscutAz(15.0))
+        }
+        v.row("m_d", ui.Box { w: .Fill, gap: 4.0f32, align: .Center }) { mut v =>
+            v.text("l", "Dist D: ${fmt_fixed(s.detector.distance_mm, 2u64)} mm", mono_st)
+            v.spacer("d_sp", .Fill, .Hug)
+            ui.kit.button(mut v, "dm", "-0.5", btn_sec, .Dark, .NudgeDistance(-0.5))
+            ui.kit.button(mut v, "dp", "+0.5", btn_sec, .Dark, .NudgeDistance(0.5))
+        }
+        ui.kit.button(mut v, "b_seed", "Fit From Manual Guess", btn_pri, .Dark, .FitFromManualGuess)
+    }
+
+    draw_fit_summary_card(s, mut v)
+}
+
+priv fn draw_tab_model(s: AppState, mut v: ui.View<AppMsg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_card_bg())
+        border: .Some(col_border())
+        border_w: 1.0f32
+        radius: 8.0f32
+        pad: ui.Insets.all(10.0f32)
+    })
+    let mono_st = v.style(ui.Style { color: .Some(col_cyan()), font: font_mono() })
+    let muted_st = v.style(ui.Style { color: .Some(col_muted()), font: font_caption() })
+    let btn_sec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0f32, disabled: false, fill: false }
+
+    v.col("mod_card", ui.Box { w: .Fill, gap: 8.0f32, style: card_st }) { mut v =>
+        draw_section_label(mut v, "mod_h", "General Crystallography Model")
+        let lat = s.crystal.lattice
+        v.text("m_cur", "${s.crystal.name} · Surface ${fmt_hkl(s.orientation.surface_hkl)} · ${s.crystal.basis.len()} atoms", mono_st)
+        v.text("m_lat", "a=${fmt_fixed(lat.a, 4u64)} b=${fmt_fixed(lat.b, 4u64)} c=${fmt_fixed(lat.c, 4u64)} A · (${fmt_fixed(lat.alpha_deg, 1u64)}, ${fmt_fixed(lat.beta_deg, 1u64)}, ${fmt_fixed(lat.gamma_deg, 1u64)}) deg", muted_st)
+        v.row("m_xtals", ui.Box { w: .Fill, gap: 4.0f32 }) { mut v =>
+            ui.kit.button(mut v, "x_dia", "Diamond", btn_sec, .Dark, .SetModelCrystal("Diamond"))
+            ui.kit.button(mut v, "x_si", "Silicon", btn_sec, .Dark, .SetModelCrystal("Silicon"))
+            ui.kit.button(mut v, "x_ge", "Ge", btn_sec, .Dark, .SetModelCrystal("Germanium"))
+            ui.kit.button(mut v, "x_sap", "Sapphire", btn_sec, .Dark, .SetModelCrystal("Sapphire"))
+        }
+        v.row("m_cuts", ui.Box { w: .Fill, gap: 4.0f32 }) { mut v =>
+            ui.kit.button(mut v, "c100", "(1 0 0)", btn_sec, .Dark, .SetModelSurface(1i32, 0i32, 0i32))
+            ui.kit.button(mut v, "c110", "(1 1 0)", btn_sec, .Dark, .SetModelSurface(1i32, 1i32, 0i32))
+            ui.kit.button(mut v, "c111", "(1 1 1)", btn_sec, .Dark, .SetModelSurface(1i32, 1i32, 1i32))
+            ui.kit.button(mut v, "c113", "(1 1 3)", btn_sec, .Dark, .SetModelSurface(1i32, 1i32, 3i32))
+            ui.kit.button(mut v, "c001", "(0 0 1)", btn_sec, .Dark, .SetModelSurface(0i32, 0i32, 1i32))
+        }
+        v.text("m_proj", "Projected reflections: ${s.projected_spots.len()} · E=[${fmt_fixed(s.proj_cfg.min_energy_kev, 1u64)}, ${fmt_fixed(s.proj_cfg.max_energy_kev, 1u64)}] keV · n_max=${s.proj_cfg.n_max}", muted_st)
+    }
+}
+
+priv fn draw_fit_summary_card(s: AppState, mut v: ui.View<AppMsg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_card_bg())
+        border: .Some(col_border())
+        border_w: 1.0f32
+        radius: 8.0f32
+        pad: ui.Insets.all(10.0f32)
+    })
+    let muted_st = v.style(ui.Style { color: .Some(col_muted()), font: font_caption() })
+    let mono_st = v.style(ui.Style { color: .Some(col_text()), font: font_mono() })
+
+    v.col("fit_card", ui.Box { w: .Fill, gap: 8.0f32, style: card_st }) { mut v =>
+        draw_section_label(mut v, "fit_h", "Metrology Fit Results")
+        match s.last_fit {
+            .Some(fit) => {
+                v.row("met_r1", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+                    draw_metric_tile(mut v, "m_mc", "Miscut", "${fmt_fixed(fit.miscut_deg.value, 3u64)} ± ${fmt_fixed(fit.miscut_deg.sigma, 3u64)}°", col_mint())
+                    draw_metric_tile(mut v, "m_az", "Azimuth", "${fmt_fixed(fit.azimuth_deg.value, 2u64)}°", col_cyan())
+                }
+                v.row("met_r2", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+                    draw_metric_tile(mut v, "m_d", "Distance D", "${fmt_fixed(fit.distance_mm.value, 3u64)} mm", col_amber())
+                    draw_metric_tile(mut v, "m_rms", "RMS (${fit.total_matches} pts)", "${fmt_fixed(fit.rms_residual_px, 2u64)} px", if fit.rms_residual_px < 1.5 { col_mint() } else { col_coral() })
+                }
+                v.text("fit_det", "Pitch ${fmt_signed(fit.pitch_deg.value, 2u64)}° · Yaw ${fmt_signed(fit.yaw_deg.value, 2u64)}° · Lever ${fmt_signed(fit.az_lever_arm_mm.value, 1u64)} mm", mono_st)
+                v.text("fit_bc", "Beam (${fmt_fixed(fit.beam_center_x_px.value, 1u64)}, ${fmt_fixed(fit.beam_center_y_px.value, 1u64)}) px · Miscut Az ${fmt_fixed(fit.miscut_azimuth_deg.value, 1u64)}°", muted_st)
+            }
+            .None => {
+                v.text("fit_none", "Run a sweep or click Auto Fit to solve miscut, azimuth, and detector tilt with 1-sigma uncertainties.", muted_st)
+            }
+        }
+    }
+}
+
+pub fn draw_workspace_screen(s: AppState, mut v: ui.View<AppMsg>) {
+    let root_st = v.style(ui.Style { bg: .Some(col_app_bg()), pad: ui.Insets.all(10.0f32) })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(col_panel_bg())
+        border: .Some(col_border())
+        border_w: 1.0f32
+        radius: 8.0f32
+        pad: ui.Insets { top: 7.0f32, right: 12.0f32, bottom: 7.0f32, left: 12.0f32, specified: true }
+    })
+    let dock_st = v.style(ui.Style {
+        bg: .Some(col_panel_bg())
+        border: .Some(col_border())
+        border_w: 1.0f32
+        radius: 8.0f32
+        pad: ui.Insets.all(10.0f32)
+    })
+    let vp_st = v.style(ui.Style {
+        bg: .Some(col_viewport_bg())
+        border: .Some(col_border())
+        border_w: 1.0f32
+        radius: 8.0f32
+        clip_children: true
+    })
+    let title_st = v.style(ui.Style { color: .Some(col_text()), font: font_title() })
+    let mono_st = v.style(ui.Style { color: .Some(col_cyan()), font: font_mono() })
+    let status_st = v.style(ui.Style { color: .Some(if s.status_is_err { col_coral() } else { col_muted() }), font: font_mono() })
+    let btn_sec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0f32, disabled: false, fill: false }
+    let btn_pri = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0f32, disabled: false, fill: false }
+
+    // Responsive viewport box sized from current window dimensions without forcing rebuild loops
+    let vp_size = v.vp()
+    let win_w = if vp_size.w > 400.0f32 { vp_size.w } else { 1360.0f32 }
+    let win_h = if vp_size.h > 300.0f32 { vp_size.h } else { 820.0f32 }
+    let dock_w = 370.0f32
+    let drawer_h = if s.show_browser { 186.0f32 } else { 0.0f32 }
+    let vp_w_raw = win_w - dock_w - 34.0f32
+    let vp_h_raw = win_h - 178.0f32 - drawer_h
+    let vp_w = if vp_w_raw > 420.0f32 { vp_w_raw } else { 420.0f32 }
+    let vp_h = if vp_h_raw > 260.0f32 { vp_h_raw } else { 260.0f32 }
+    let tf = compute_viewport_transform(vp_w, vp_h, s.det_w.to_u64(), s.det_h.to_u64(), s.zoom, s.pan_x, s.pan_y)
+    let tris = build_viewport_tris(s, tf)
+
+    v.stack("ws_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("ws_root", ui.Box { w: .Fill, h: .Fill, gap: 10.0f32, style: root_st }) { mut v =>
+            // Top Studio Bar
+            v.row("topbar", ui.Box { w: .Fill, gap: 8.0f32, align: .Center, style: bar_st }) { mut v =>
+                v.text("brand", "Bloodstone", title_st)
+                ui.kit.badge(mut v, "b_blood", "Pure Blood", .Accent, .Dark)
+                let rig_lbl = if s.live_mode { "LIVE · Rig…" } else { "SIM · Rig…" }
+                ui.kit.button(mut v, "btn_rig", rig_lbl, if s.live_mode { btn_pri } else { btn_sec }, .Dark, .ToggleHardwareModal)
+                ui.kit.button(mut v, "btn_plate", "Plate Setup", btn_sec, .Dark, .SetScreen(.PlateSetup))
+                ui.kit.button(mut v, "btn_browser", if s.show_browser { "Hide Browser" } else { "Data Browser" }, btn_sec, .Dark, .ToggleBrowserDrawer)
+                v.spacer("tb_sp", .Fill, .Hug)
+                if s.rig_calibrated {
+                    ui.kit.badge(mut v, "b_cal", "RIG CALIBRATED", .Ok, .Dark)
+                }
+                v.text("cur_xtal", "${s.crystal.name} ${fmt_hkl(s.orientation.surface_hkl)} · Slot ${s.selected_coord.id()}", mono_st)
+                ui.kit.button(mut v, "btn_qsnap", "Snap", btn_pri, .Dark, .SnapExposure)
+            }
+
+            // Main Split: Detector Viewport (left) + 5-Tab Control Dock (right)
+            v.row("main_split", ui.Box { w: .Fill, h: .Fill, gap: 10.0f32 }) { mut v =>
+                v.col("vp_col", ui.Box { w: .Fill, h: .Fill, gap: 6.0f32 }) { mut v =>
+                    // Viewport toolbar (Tools + Colormap + Scale + Overlays + Zoom)
+                    v.row("vp_tools", ui.Box { w: .Fill, gap: 4.0f32, align: .Center }) { mut v =>
+                        ui.kit.button(mut v, "t_ins", "Inspect", if s.tool == .Inspect { btn_pri } else { btn_sec }, .Dark, .SetTool(.Inspect))
+                        ui.kit.button(mut v, "t_roi", "ROI", if s.tool == .DrawRoi { btn_pri } else { btn_sec }, .Dark, .SetTool(.DrawRoi))
+                        ui.kit.button(mut v, "t_msk", "Mask", if s.tool == .DrawMask { btn_pri } else { btn_sec }, .Dark, .SetTool(.DrawMask))
+                        ui.kit.button(mut v, "t_prn", "Prune", if s.tool == .PruneSpot { btn_pri } else { btn_sec }, .Dark, .SetTool(.PruneSpot))
+                        v.spacer("t_gap", .Fixed { pt: 8.0f32 }, .Hug)
+                        ui.kit.button(mut v, "ov_m", "Model", if s.overlays.show_model { btn_pri } else { btn_sec }, .Dark, .ToggleOverlay(0u64))
+                        ui.kit.button(mut v, "ov_d", "Spots", if s.overlays.show_detected { btn_pri } else { btn_sec }, .Dark, .ToggleOverlay(1u64))
+                        ui.kit.button(mut v, "ov_q", "8x Quiver", if s.overlays.show_quiver { btn_pri } else { btn_sec }, .Dark, .ToggleOverlay(3u64))
+                        ui.kit.button(mut v, "ov_z", "Zones", if s.overlays.show_zones { btn_pri } else { btn_sec }, .Dark, .ToggleOverlay(4u64))
+                        v.spacer("t_sp", .Fill, .Hug)
+                        ui.kit.button(mut v, "cm_m", s.cmap.label(), btn_sec, .Dark, .SetColormap(match s.cmap { .Magma => .Plasma, .Plasma => .Bone, .Bone => .Magma }))
+                        ui.kit.button(mut v, "sc_t", s.scale.label(), btn_sec, .Dark, .ToggleScale)
+                        ui.kit.button(mut v, "z_in", "+", btn_sec, .Dark, .ZoomIn)
+                        ui.kit.button(mut v, "z_out", "-", btn_sec, .Dark, .ZoomOut)
+                        ui.kit.button(mut v, "z_rst", "Fit", btn_sec, .Dark, .ResetView)
+                    }
+
+                    // GPU Detector Image + Unbounded v.tris Vector Mesh
+                    v.stack("viewport", ui.Box {
+                        w: .Fixed { pt: vp_w }
+                        h: .Fixed { pt: vp_h }
+                        style: vp_st
+                    }) { mut v =>
+                        v.col("img_layer", ui.Box {
+                            w: .Fill
+                            h: .Fill
+                            style: v.style(ui.Style {
+                                pad: ui.Insets { top: tf.origin_y, right: 0.0f32, bottom: 0.0f32, left: tf.origin_x, specified: true }
+                            })
+                        }) { mut v =>
+                            if !s.image_id.is_none() {
+                                v.image("heatmap", ui.Size { w: tf.img_w, h: tf.img_h }, s.image_id)
+                            }
+                        }
+                        v.col("overlay_layer", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                            v.tris(tris.view_of())
+                        }
+                    }
+                    v.on_input { move e =>
+                        let det = local_to_det(tf, e.x, e.y)
+                        match e.kind {
+                            .Down { button: _, clicks: _ } => .Send(.PointerDown(det.0, det.1))
+                            .Move => .Send(.PointerMove(det.0, det.1))
+                            .Up { button: _ } => .Send(.PointerUp(det.0, det.1))
+                            .Leave => .Send(.PointerLeave)
+                            .Wheel { dx: _, dy, precise: _ } => if dy < 0.0f32 { .Send(.ZoomIn) } else { .Send(.ZoomOut) }
+                            _ => .Pass
+                        }
+                    }
+
+                    // Hover HKL HUD + Status Footer
+                    let hud_text = if s.hover_valid {
+                        let hx = s.hover_x.to_i64()
+                        let hy = s.hover_y.to_i64()
+                        match find_hovered_spot(s, s.hover_x.to_f64(), s.hover_y.to_f64()) {
+                            .Some(hi) => {
+                                let res_s = match hi.residual_px {
+                                    .Some(r) => " · Δ=${fmt_fixed(r, 2u64)} px"
+                                    .None => ""
+                                }
+                                "HKL ${fmt_hkl(hi.hkl)} · E=${fmt_fixed(hi.energy_kev, 2u64)} keV · d=${fmt_fixed(hi.d_spacing, 3u64)} A · 2θ=${fmt_fixed(hi.two_theta_deg, 1u64)}°$res_s · det=($hx,$hy) I=${s.hover_val}"
+                            }
+                            .None => "det=($hx, $hy) · I=${s.hover_val} · ${s.status_line}"
+                        }
+                    } else {
+                        s.status_line.clone()
+                    }
+                    v.text("hud_bar", hud_text, status_st)
+                }
+
+                // Right Control Dock (5 tabs: Live | Sweep | Plate | Analyze | Model)
+                v.col("right_dock", ui.Box { w: .Fixed { pt: dock_w }, h: .Fill, gap: 10.0f32, style: dock_st }) { mut v =>
+                    ui.kit.tabs(mut v, "dock_tabs", ["Live", "Sweep", "Plate", "Analyze", "Model"], s.tab.index(), .Pill, .Dark) { idx => .SelectTab(idx) }
+                    v.scroll("dock_body", ui.Box { w: .Fill, h: .Fill, gap: 10.0f32 }) { mut v =>
+                        match s.tab {
+                            .Live => draw_tab_live(s, mut v)
+                            .Sweep => draw_tab_sweep(s, mut v)
+                            .Plate => draw_tab_plate(s, mut v)
+                            .Analyze => draw_tab_analyze(s, mut v)
+                            .Model => draw_tab_model(s, mut v)
+                        }
+                    }
+                }
+            }
+
+            if s.show_browser {
+                draw_browser_drawer(s, mut v)
+            }
+        }
+
+        if s.show_hardware_modal {
+            draw_hardware_modal(s, mut v)
+        }
+    }
+}
+
+pub fn draw_app(s: AppState, mut v: ui.View<AppMsg>) {
+    v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, .ResetView)
+    match s.screen {
+        .PlateSetup => draw_plate_setup_screen(s, mut v)
+        .Workspace => draw_workspace_screen(s, mut v)
+    }
+}

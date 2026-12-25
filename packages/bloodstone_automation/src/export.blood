@@ -1,0 +1,121 @@
+namespace bloodstone_automation
+
+priv fn replace_commas(s: str) -> str {
+    let out = std.Vec.with_capacity<u8>(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push(if b == 44u8 { 59u8 } else { b })
+    }
+    match try std.text.from_utf8(out) { .Ok(t) => t, .Err(_) => "" }
+}
+
+pub fn format_batch_csv(results: [SweepRunResult]) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("slot_id,sample_id,material,surface_hkl,plan,points,status,miscut_deg,miscut_sigma_deg,miscut_azimuth_deg,azimuth_deg,azimuth_sigma_deg,pitch_deg,yaw_deg,distance_mm,rms_px,matches,error\n")
+    for i in 0..results.len() {
+        let r = results[i]
+        let slot_id = match r.slot_id { .Some(s) => s, .None => "-" }
+        let hkl = "(${r.surface_hkl.h} ${r.surface_hkl.k} ${r.surface_hkl.l})"
+        let status = match r.error { .Some(_) => "ERROR", .None => "OK" }
+        let err_msg = match r.error { .Some(e) => replace_commas(e), .None => "" }
+        match r.fit {
+            .Some(fit) => {
+                b.push_str("$slot_id,${r.sample_id},${r.material_name},$hkl,${r.plan_name},${r.points_acquired},$status,${fit.miscut_deg.value},${fit.miscut_deg.sigma},${fit.miscut_azimuth_deg.value},${fit.azimuth_deg.value},${fit.azimuth_deg.sigma},${fit.pitch_deg.value},${fit.yaw_deg.value},${fit.distance_mm.value},${fit.rms_residual_px},${fit.total_matches},$err_msg\n")
+            }
+            .None => {
+                b.push_str("$slot_id,${r.sample_id},${r.material_name},$hkl,${r.plan_name},${r.points_acquired},$status,,,,,,,,,,,$err_msg\n")
+            }
+        }
+    }
+    b.finish()
+}
+
+pub fn write_batch_csv(path: str, results: [SweepRunResult]) -> Result<(), str> needs { std.sys.Fs } {
+    let csv_text = format_batch_csv(results)
+    let w_opt: Option<()> = try std.sys.Fs.write(path, std.bytes.of_str(csv_text))
+    match w_opt {
+        .Some(_) => .Ok(())
+        .None => .Err("failed to write batch CSV: $path")
+    }
+}
+
+@derive(std.Json)
+priv struct JsonEntry {
+    slot_id: Option<str>
+    sample_id: str
+    material_name: str
+    surface_hkl: bloodstone_core.Hkl
+    plan_name: str
+    points_acquired: u64
+    miscut_deg: Option<f64>
+    miscut_sigma_deg: Option<f64>
+    miscut_azimuth_deg: Option<f64>
+    azimuth_deg: Option<f64>
+    azimuth_sigma_deg: Option<f64>
+    pitch_deg: Option<f64>
+    yaw_deg: Option<f64>
+    distance_mm: Option<f64>
+    rms_residual_px: Option<f64>
+    total_matches: Option<u64>
+    error: Option<str>
+}
+
+@derive(std.Json)
+priv struct JsonReport {
+    plate_name: str
+    entries: std.Vec<JsonEntry>
+}
+
+pub fn write_batch_json(path: str, plate_name: str, results: [SweepRunResult]) -> Result<(), str> needs { std.sys.Fs } {
+    let entries = std.Vec.with_capacity<JsonEntry>(results.len())
+    for i in 0..results.len() {
+        let r = results[i]
+        match r.fit {
+            .Some(f) => entries.push(JsonEntry {
+                slot_id: r.slot_id.clone(),
+                sample_id: r.sample_id.clone(),
+                material_name: r.material_name.clone(),
+                surface_hkl: r.surface_hkl,
+                plan_name: r.plan_name.clone(),
+                points_acquired: r.points_acquired,
+                miscut_deg: .Some(f.miscut_deg.value),
+                miscut_sigma_deg: .Some(f.miscut_deg.sigma),
+                miscut_azimuth_deg: .Some(f.miscut_azimuth_deg.value),
+                azimuth_deg: .Some(f.azimuth_deg.value),
+                azimuth_sigma_deg: .Some(f.azimuth_deg.sigma),
+                pitch_deg: .Some(f.pitch_deg.value),
+                yaw_deg: .Some(f.yaw_deg.value),
+                distance_mm: .Some(f.distance_mm.value),
+                rms_residual_px: .Some(f.rms_residual_px),
+                total_matches: .Some(f.total_matches),
+                error: r.error.clone(),
+            })
+            .None => entries.push(JsonEntry {
+                slot_id: r.slot_id.clone(),
+                sample_id: r.sample_id.clone(),
+                material_name: r.material_name.clone(),
+                surface_hkl: r.surface_hkl,
+                plan_name: r.plan_name.clone(),
+                points_acquired: r.points_acquired,
+                miscut_deg: .None,
+                miscut_sigma_deg: .None,
+                miscut_azimuth_deg: .None,
+                azimuth_deg: .None,
+                azimuth_sigma_deg: .None,
+                pitch_deg: .None,
+                yaw_deg: .None,
+                distance_mm: .None,
+                rms_residual_px: .None,
+                total_matches: .None,
+                error: r.error.clone(),
+            })
+        }
+    }
+    let report = JsonReport { plate_name: plate_name.clone(), entries: entries }
+    let json = std.json.encode_pretty(report)
+    let w_opt: Option<()> = try std.sys.Fs.write(path, std.bytes.of_str(json))
+    match w_opt {
+        .Some(_) => .Ok(())
+        .None => .Err("failed to write batch JSON: $path")
+    }
+}

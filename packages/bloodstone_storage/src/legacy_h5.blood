@@ -1,0 +1,386 @@
+namespace bloodstone_storage
+
+pub struct LoadedFrame {
+    pub source_name: str
+    pub frame: bloodstone_hardware.AcquiredFrame
+    pub pose: bloodstone_hardware.StagePose
+    pub saved_beam_center_mm: Option<(f64, f64)>
+    pub n_frames: u64
+    pub description: str
+    pub pilatus_metadata: str
+}
+
+priv fn find_substr(hay: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len() == 0u64 { return .Some(from) }
+    if hay.len() < needle.len() || from > hay.len() - needle.len() { return .None }
+    let lim = hay.len() - needle.len()
+    for i in from..=lim {
+        let ok = for j in 0..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) { break false }
+        } else {
+            true
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn parse_scalar_number_after(text: str, key: str) -> Option<f64> {
+    let idx = match find_substr(text, key, 0u64) { .Some(v) => v, .None => return .None }
+    let data_idx = match find_substr(text, "DATA", idx + key.len()) { .Some(v) => v, .None => return .None }
+    let paren = match find_substr(text, "(0):", data_idx) { .Some(v) => v, .None => return .None }
+    let i = paren + 4u64
+    let len = text.len()
+    while i < len && (text.byte(i) == 32u8 || text.byte(i) == 9u8 || text.byte(i) == 10u8 || text.byte(i) == 13u8) {
+        i = i + 1u64
+    }
+    let start = i
+    while i < len && text.byte(i) != 32u8 && text.byte(i) != 9u8 && text.byte(i) != 10u8 && text.byte(i) != 13u8 && text.byte(i) != 44u8 {
+        i = i + 1u64
+    }
+    if i == start { return .None }
+    match try std.num.parse_f64(stor_slice(text, start, i)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn parse_scalar_string_after(text: str, key: str) -> Option<str> {
+    let idx = match find_substr(text, key, 0u64) { .Some(v) => v, .None => return .None }
+    let data_idx = match find_substr(text, "DATA", idx + key.len()) { .Some(v) => v, .None => return .None }
+    let paren = match find_substr(text, "(0):", data_idx) { .Some(v) => v, .None => return .None }
+    let i = paren + 4u64
+    let len = text.len()
+    while i < len && (text.byte(i) == 32u8 || text.byte(i) == 9u8 || text.byte(i) == 10u8 || text.byte(i) == 13u8) {
+        i = i + 1u64
+    }
+    if i >= len || text.byte(i) != 34u8 { return .None }
+    i = i + 1u64
+    let out = std.Vec.new<u8>()
+    while i < len {
+        let b = text.byte(i)
+        if b == 92u8 && i + 1u64 < len {
+            let nxt = text.byte(i + 1u64)
+            if nxt == 110u8 { out.push(10u8) }
+            else if nxt == 114u8 { out.push(13u8) }
+            else if nxt == 116u8 { out.push(9u8) }
+            else if nxt == 34u8 { out.push(34u8) }
+            else if nxt == 92u8 { out.push(92u8) }
+            else { out.push(92u8); out.push(nxt) }
+            i = i + 2u64
+        } else if b == 34u8 {
+            break
+        } else {
+            out.push(b)
+            i = i + 1u64
+        }
+    }
+    match try std.text.from_utf8(out) { .Ok(s) => .Some(s), .Err(_) => .None }
+}
+
+priv fn parse_dims_from_h5dump(text: str, dataset: str) -> Option<(u32, u32)> {
+    let needle = "DATASET \"$dataset\""
+    let idx = match find_substr(text, needle, 0u64) { .Some(v) => v, .None => return .None }
+    let simple = match find_substr(text, "SIMPLE { (", idx) { .Some(v) => v, .None => return .None }
+    let start = simple + 10u64
+    let close = match find_substr(text, ")", start) { .Some(v) => v, .None => return .None }
+    let inside = stor_slice(text, start, close)
+    let comma = match find_substr(inside, ",", 0u64) { .Some(v) => v, .None => return .None }
+    let h_opt: Option<u64> = try std.text.parse_u64(std.text.trim(stor_slice(inside, 0u64, comma)))
+    let w_opt: Option<u64> = try std.text.parse_u64(std.text.trim(stor_slice(inside, comma + 1u64, inside.len())))
+    match (w_opt, h_opt) {
+        (.Some(w), .Some(h)) => .Some((w.to_u32(), h.to_u32()))
+        _ => .None
+    }
+}
+
+priv fn parse_motor_pair(text: str, motor: str) -> (Option<f64>, Option<f64>) {
+    let needle = "GROUP \"$motor\""
+    let idx = match find_substr(text, needle, 0u64) { .Some(v) => v, .None => return (.None, .None) }
+    let end = match find_substr(text, "GROUP \"", idx + needle.len()) {
+        .Some(e) => e
+        .None => text.len()
+    }
+    let block = stor_slice(text, idx, end)
+    let hw = parse_scalar_number_after(block, "ATTRIBUTE \"hardwarePosition\"")
+    let nom = parse_scalar_number_after(block, "ATTRIBUTE \"nominalZero\"")
+    (hw, nom)
+}
+
+priv fn file_basename(path: str) -> str {
+    let len = path.len()
+    let last_sep = len
+    for i in 0..len {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 { last_sep = i }
+    }
+    if last_sep < len { stor_slice(path, last_sep + 1u64, len) } else { path.clone() }
+}
+
+priv fn file_ext_lower(path: str) -> str {
+    let name = file_basename(path)
+    let len = name.len()
+    let last_dot = len
+    for i in 0..len {
+        if name.byte(i) == 46u8 { last_dot = i }
+    }
+    if last_dot >= len || last_dot + 1u64 >= len {
+        return ""
+    }
+    let out = std.Vec.with_capacity<u8>(len - last_dot - 1u64)
+    for i in (last_dot + 1u64)..len {
+        out.push(std.text.ascii_lower(name.byte(i)))
+    }
+    match try std.text.from_utf8(out) { .Ok(s) => s, .Err(_) => "" }
+}
+
+priv fn read_u32_le_bytes(bs: [u8], off: u64) -> u32 {
+    bs[off].to_u32()
+        | (bs[off + 1u64].to_u32() << 8u32)
+        | (bs[off + 2u64].to_u32() << 16u32)
+        | (bs[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le_bytes(bs: [u8], off: u64) -> u64 {
+    read_u32_le_bytes(bs, off).to_u64() | (read_u32_le_bytes(bs, off + 4u64).to_u64() << 32u64)
+}
+
+pub fn read_legacy_h5(path: str) -> Result<LoadedFrame, StorageError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.Command {
+        program: "h5dump",
+        args: std.Vec.new<str>(),
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 10000000000u64,
+        raw_win_args: .None,
+    }
+    std.sys.arg(mut cmd, "-A")
+    std.sys.arg(mut cmd, path)
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let meta = match out_opt {
+        .Some(o) => o.stdout
+        .None => return .Err(StorageError.new("failed to run `h5dump -A` for $path (install hdf5 tools)"))
+    }
+
+    let dims = match parse_dims_from_h5dump(meta, "image") {
+        .Some(d) => d
+        .None => match parse_dims_from_h5dump(meta, "summedImage") {
+            .Some(d) => d
+            .None => (487u32, 195u32)
+        }
+    }
+    let width = dims.0
+    let height = dims.1
+
+    let exposure_s = match parse_scalar_number_after(meta, "ATTRIBUTE \"exposureTime\"") { .Some(v) => v, .None => 1.0 }
+    let n_frames = match parse_scalar_number_after(meta, "ATTRIBUTE \"nFrames\"") {
+        .Some(v) => std.f64.round(bloodstone_core.max_f64(v, 1.0)).to_u64()
+        .None => 1u64
+    }
+    let thr_raw = match parse_scalar_number_after(meta, "ATTRIBUTE \"threshold\"") { .Some(v) => v, .None => 9500.0 }
+    let threshold_kev = if thr_raw > 100.0 { thr_raw / 1000.0 } else { thr_raw }
+    let pilatus_metadata = match parse_scalar_string_after(meta, "ATTRIBUTE \"metadata\"") { .Some(s) => s, .None => "" }
+    let description = match parse_scalar_string_after(meta, "ATTRIBUTE \"description\"") { .Some(s) => s, .None => "" }
+
+    let saved_bc: Option<(f64, f64)> = match (
+        parse_scalar_number_after(meta, "ATTRIBUTE \"beamCenterX\""),
+        parse_scalar_number_after(meta, "ATTRIBUTE \"beamCenterY\""),
+    ) {
+        (.Some(bx), .Some(by)) => .Some((bx, by))
+        _ => .None
+    }
+
+    let xp = parse_motor_pair(meta, "x")
+    let yp = parse_motor_pair(meta, "y")
+    let azp = parse_motor_pair(meta, "az")
+    let tipp = parse_motor_pair(meta, "tip")
+    let tiltp = parse_motor_pair(meta, "tilt")
+
+    let pose = bloodstone_hardware.StagePose {
+        x_mm: match xp.0 { .Some(v) => v, .None => 0.0 },
+        y_mm: match yp.0 { .Some(v) => v, .None => 0.0 },
+        az_deg: (match azp.0 { .Some(v) => v, .None => 0.0 }) - (match azp.1 { .Some(v) => v, .None => 0.0 }),
+        tip_deg: (match tipp.0 { .Some(v) => v, .None => 0.0 }) - (match tipp.1 { .Some(v) => v, .None => 0.0 }),
+        tilt_deg: (match tiltp.0 { .Some(v) => v, .None => 0.0 }) - (match tiltp.1 { .Some(v) => v, .None => 0.0 }),
+    }
+
+    let now_ns = std.sys.Clock.now()
+    let tmp_bin = "/tmp/laue_blood_h5_${now_ns}.bin"
+    let datasets = ["/image/image", "/acquisition/summedImage"]
+    let dumped = false
+    for di in 0..datasets.len() {
+        let dcmd = std.sys.Command {
+            program: "h5dump",
+            args: std.Vec.new<str>(),
+            cwd: "",
+            env: .None,
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 10000000000u64,
+            raw_win_args: .None,
+        }
+        std.sys.arg(mut dcmd, "-d")
+        std.sys.arg(mut dcmd, datasets[di])
+        std.sys.arg(mut dcmd, "-b")
+        std.sys.arg(mut dcmd, "LE")
+        std.sys.arg(mut dcmd, "-o")
+        std.sys.arg(mut dcmd, tmp_bin)
+        std.sys.arg(mut dcmd, path)
+        let ok_opt: Option<std.sys.Output> = try std.sys.Process.run(dcmd)
+        let exists = match try std.sys.Fs.exists(tmp_bin) { .Ok(b) => b, .Err(_) => false }
+        match ok_opt {
+            .Some(_) => if exists { dumped = true; break }
+            .None => ()
+        }
+    }
+    if !dumped {
+        let _ = try std.sys.Fs.remove(tmp_bin)
+        return .Err(StorageError.new("failed to extract image dataset from $path"))
+    }
+    let raw_opt: Option<std.Vec<u8>> = try std.sys.Fs.read(tmp_bin)
+    let _ = try std.sys.Fs.remove(tmp_bin)
+    let raw = match raw_opt {
+        .Some(bs) => bs
+        .None => return .Err(StorageError.new("failed to read temporary h5 binary dump"))
+    }
+
+    let w_u = width.to_u64()
+    let h_u = height.to_u64()
+    if w_u == 0u64 || h_u == 0u64 || w_u * h_u > MAX_IMAGE_PIXELS {
+        return .Err(StorageError.new("invalid HDF5 image dimensions"))
+    }
+    let n_px = w_u * h_u
+    let rv = raw.view_of()
+    let counts = std.Vec.with_capacity<i32>(n_px)
+    if rv.len() == n_px * 8u64 {
+        for i in 0..n_px {
+            let v = read_u64_le_bytes(rv, i * 8u64)
+            let c = if v > 2147483647u64 { 2147483647u64 } else { v }
+            counts.push(c.to_i64().to_i32())
+        }
+    } else if rv.len() == n_px * 4u64 {
+        for i in 0..n_px {
+            let bits = read_u32_le_bytes(rv, i * 4u64)
+            let sv = if bits <= 2147483647u32 { bits.to_i32() } else { (bits.to_i64() - 4294967296i64).to_i32() }
+            counts.push(sv)
+        }
+    } else {
+        return .Err(StorageError.new("unexpected HDF5 pixel buffer size ${rv.len()} bytes"))
+    }
+
+    .Ok(LoadedFrame {
+        source_name: file_basename(path),
+        frame: bloodstone_hardware.AcquiredFrame {
+            width: width,
+            height: height,
+            counts: counts,
+            exposure_s: exposure_s,
+            threshold_kev: threshold_kev,
+        },
+        pose: pose,
+        saved_beam_center_mm: saved_bc,
+        n_frames: n_frames,
+        description: description,
+        pilatus_metadata: pilatus_metadata,
+    })
+}
+
+pub fn read_legacy_scan_dir(dir: str) -> Result<std.Vec<LoadedFrame>, StorageError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(es) => es
+        .Err(_) => return .Err(StorageError.new("failed to read directory: $dir"))
+    }
+    let paths = std.Vec.new<str>()
+    for e in entries {
+        let ext = file_ext_lower(e.name)
+        if ext == "h5" || ext == "hdf5" {
+            paths.push(join_path(dir, e.name))
+        }
+    }
+    if paths.len() == 0u64 {
+        return .Err(StorageError.new("no .h5 files found in $dir"))
+    }
+    let frames = std.Vec.with_capacity<LoadedFrame>(paths.len())
+    let pv = paths.view_of()
+    for i in 0..pv.len() {
+        match read_legacy_h5(pv[i]) {
+            .Ok(fr) => frames.push(fr)
+            .Err(err) => return .Err(err)
+        }
+    }
+    frames.sort_by(|a: LoadedFrame, b: LoadedFrame| -> std.Ordering {
+        if a.pose.az_deg < b.pose.az_deg { .Less }
+        else if a.pose.az_deg > b.pose.az_deg { .Greater }
+        else { .Equal }
+    })
+    .Ok(frames)
+}
+
+pub fn load_path_auto(path: str) -> Result<std.Vec<LoadedFrame>, StorageError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let st = match try std.sys.Fs.stat(path) {
+        .Ok(s) => s
+        .Err(_) => return .Err(StorageError.new("path does not exist: $path"))
+    }
+    if st.kind == .Dir {
+        match read_legacy_scan_dir(path) {
+            .Ok(h5s) => return .Ok(h5s)
+            .Err(_) => ()
+        }
+        let entries = match try std.sys.Fs.list(path) {
+            .Ok(es) => es
+            .Err(_) => return .Err(StorageError.new("failed to list directory: $path"))
+        }
+        let tiffs = std.Vec.new<str>()
+        for e in entries {
+            let ext = file_ext_lower(e.name)
+            if ext == "tif" || ext == "tiff" {
+                tiffs.push(join_path(path, e.name))
+            }
+        }
+        if tiffs.len() == 0u64 {
+            return .Err(StorageError.new("no .h5 or .tif/.tiff files found in $path"))
+        }
+        let out = std.Vec.with_capacity<LoadedFrame>(tiffs.len())
+        let tv = tiffs.view_of()
+        for i in 0..tv.len() {
+            let tf = match read_pilatus_tiff(tv[i]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let meta = parse_pilatus_stage_metadata(tf.image_description)
+            out.push(LoadedFrame {
+                source_name: file_basename(tv[i]),
+                frame: tf.frame,
+                pose: meta.0,
+                saved_beam_center_mm: .None,
+                n_frames: meta.1,
+                description: "",
+                pilatus_metadata: tf.image_description,
+            })
+        }
+        return .Ok(out)
+    }
+
+    let ext = file_ext_lower(path)
+    if ext == "tif" || ext == "tiff" {
+        let tf = match read_pilatus_tiff(path) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let meta = parse_pilatus_stage_metadata(tf.image_description)
+        let out = std.Vec.with_capacity<LoadedFrame>(1u64)
+        out.push(LoadedFrame {
+            source_name: file_basename(path),
+            frame: tf.frame,
+            pose: meta.0,
+            saved_beam_center_mm: .None,
+            n_frames: meta.1,
+            description: "",
+            pilatus_metadata: tf.image_description,
+        })
+        .Ok(out)
+    } else if ext == "h5" || ext == "hdf5" {
+        let fr = match read_legacy_h5(path) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let out = std.Vec.with_capacity<LoadedFrame>(1u64)
+        out.push(fr)
+        .Ok(out)
+    } else {
+        .Err(StorageError.new("unsupported file extension \".$ext\" (expected .tif, .tiff, .h5, or directory)"))
+    }
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "bloodstone_hardware"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "bloodstone_core", source: .Workspace }
+        Dep { name: "bloodstone_sim", source: .Workspace }
+    ]
+}

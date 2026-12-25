@@ -1,0 +1,195 @@
+namespace bloodstone_ui
+
+@derive(Copy, Eq)
+pub enum Colormap {
+    Magma
+    Plasma
+    Bone
+}
+
+pub fn Colormap.label(c: Colormap) -> str {
+    match c {
+        .Magma => "Magma"
+        .Plasma => "Plasma"
+        .Bone => "Bone"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum IntensityScale {
+    Log10
+    Linear
+}
+
+pub fn IntensityScale.label(s: IntensityScale) -> str {
+    match s {
+        .Log10 => "Log10"
+        .Linear => "Linear"
+    }
+}
+
+priv fn clamp01(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 } else if x > 1.0f32 { 1.0f32 } else { x }
+}
+
+priv fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+priv fn f32_to_u8(x: f32) -> u8 {
+    let c = clamp01(x) * 255.0f32 + 0.5f32
+    if c >= 255.0f32 { 255u8 }
+    else if c <= 0.0f32 { 0u8 }
+    else { c.to_u64().to_u8() }
+}
+
+priv fn sample_stops(t: f32, stops: [(f32, f32, f32)]) -> (u8, u8, u8) {
+    let n = stops.len()
+    if n == 0u64 { return (0u8, 0u8, 0u8) }
+    if n == 1u64 {
+        let s = stops[0u64]
+        return (f32_to_u8(s.0), f32_to_u8(s.1), f32_to_u8(s.2))
+    }
+    let u = clamp01(t) * (n - 1u64).to_f32()
+    let idx = u.to_u64()
+    if idx + 1u64 >= n {
+        let s = stops[n - 1u64]
+        return (f32_to_u8(s.0), f32_to_u8(s.1), f32_to_u8(s.2))
+    }
+    let frac = u - idx.to_f32()
+    let a = stops[idx]
+    let b = stops[idx + 1u64]
+    (
+        f32_to_u8(lerp_f32(a.0, b.0, frac)),
+        f32_to_u8(lerp_f32(a.1, b.1, frac)),
+        f32_to_u8(lerp_f32(a.2, b.2, frac)),
+    )
+}
+
+pub fn map_color(cmap: Colormap, t: f32) -> (u8, u8, u8) {
+    match cmap {
+        .Magma => sample_stops(t, [
+            (0.001f32, 0.000f32, 0.014f32),
+            (0.110f32, 0.063f32, 0.267f32),
+            (0.318f32, 0.071f32, 0.486f32),
+            (0.514f32, 0.149f32, 0.506f32),
+            (0.718f32, 0.216f32, 0.475f32),
+            (0.906f32, 0.369f32, 0.365f32),
+            (0.988f32, 0.624f32, 0.427f32),
+            (0.987f32, 0.991f32, 0.750f32),
+        ])
+        .Plasma => sample_stops(t, [
+            (0.050f32, 0.030f32, 0.528f32),
+            (0.295f32, 0.012f32, 0.631f32),
+            (0.545f32, 0.043f32, 0.647f32),
+            (0.722f32, 0.196f32, 0.537f32),
+            (0.859f32, 0.361f32, 0.408f32),
+            (0.957f32, 0.533f32, 0.286f32),
+            (0.996f32, 0.737f32, 0.169f32),
+            (0.940f32, 0.975f32, 0.131f32),
+        ])
+        .Bone => sample_stops(t, [
+            (0.000f32, 0.000f32, 0.000f32),
+            (0.145f32, 0.145f32, 0.196f32),
+            (0.290f32, 0.290f32, 0.392f32),
+            (0.443f32, 0.502f32, 0.569f32),
+            (0.600f32, 0.690f32, 0.725f32),
+            (0.765f32, 0.855f32, 0.863f32),
+            (1.000f32, 1.000f32, 1.000f32),
+        ])
+    }
+}
+
+pub fn auto_contrast_bounds_i32(
+    counts: [i32],
+    width: u32,
+    height: u32,
+    mask: bloodstone_analysis.AnalysisMask,
+) -> (f32, f32) {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let sample = std.Vec.with_capacity<i32>(4096u64)
+    let stride = if w * h > 16000u64 { 4u64 } else { 1u64 }
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            let idx = y * w + x
+            if idx < counts.len() {
+                let v = counts[idx]
+                if v >= 0i32 && mask.allows(x.to_u32(), y.to_u32(), width, height) {
+                    sample.push(v)
+                }
+            }
+            x = x + stride
+        }
+        y = y + 1u64
+    }
+    if sample.len() < 4u64 {
+        return (1.0f32, 1000.0f32)
+    }
+    sample.sort_by(|a: i32, b: i32| -> std.Ordering {
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+    let n = sample.len()
+    let lo_idx = (n * 5u64) / 100u64
+    let hi_idx = (n * 996u64) / 1000u64
+    let vmin = sample[lo_idx].to_f32()
+    let vmax = sample[if hi_idx < n { hi_idx } else { n - 1u64 }].to_f32()
+    let v_lo = if vmin < 0.0f32 { 0.0f32 } else { vmin }
+    let v_hi = if vmax <= v_lo + 10.0f32 { v_lo + 200.0f32 } else { vmax }
+    (v_lo, v_hi)
+}
+
+pub fn render_counts_rgba(
+    counts: [i32],
+    w: u64,
+    h: u64,
+    cmap: Colormap,
+    scale: IntensityScale,
+    vmin: f32,
+    vmax: f32,
+    mut out_rgba: std.Vec<u8>,
+) {
+    let total = w * h
+    out_rgba.clear()
+    out_rgba.reserve(total * 4u64)
+    let lo = match scale {
+        .Log10 => std.f32.log10((if vmin < 0.0f32 { 0.0f32 } else { vmin }) + 1.0f32)
+        .Linear => vmin
+    }
+    let hi_raw = match scale {
+        .Log10 => std.f32.log10((if vmax < 2.0f32 { 2.0f32 } else { vmax }) + 1.0f32)
+        .Linear => vmax
+    }
+    let span = if hi_raw - lo > 1.0e-5f32 { hi_raw - lo } else { 1.0f32 }
+    let n = if counts.len() < total { counts.len() } else { total }
+    for i in 0..n {
+        let raw = counts[i]
+        if raw < 0i32 {
+            // Dead / module gap pixel -> dark slate sentinel
+            out_rgba.push(14u8)
+            out_rgba.push(18u8)
+            out_rgba.push(24u8)
+            out_rgba.push(255u8)
+        } else {
+            let rf = raw.to_f32()
+            let mapped = match scale {
+                .Log10 => std.f32.log10(rf + 1.0f32)
+                .Linear => rf
+            }
+            let t = clamp01((mapped - lo) / span)
+            let rgb = map_color(cmap, t)
+            out_rgba.push(rgb.0)
+            out_rgba.push(rgb.1)
+            out_rgba.push(rgb.2)
+            out_rgba.push(255u8)
+        }
+    }
+    for _ in n..total {
+        out_rgba.push(0u8)
+        out_rgba.push(0u8)
+        out_rgba.push(0u8)
+        out_rgba.push(255u8)
+    }
+}

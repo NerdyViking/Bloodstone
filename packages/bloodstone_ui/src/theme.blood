@@ -1,0 +1,118 @@
+namespace bloodstone_ui
+
+// Dark scientific studio color palette (sRGB -> linear via ui.Color.srgb).
+pub fn col_app_bg() -> ui.Color { ui.Color.srgb(15u8, 18u8, 25u8, 1.0f32) }
+pub fn col_panel_bg() -> ui.Color { ui.Color.srgb(22u8, 26u8, 36u8, 1.0f32) }
+pub fn col_card_bg() -> ui.Color { ui.Color.srgb(29u8, 35u8, 48u8, 1.0f32) }
+pub fn col_elevated_bg() -> ui.Color { ui.Color.srgb(37u8, 44u8, 60u8, 1.0f32) }
+pub fn col_viewport_bg() -> ui.Color { ui.Color.srgb(9u8, 11u8, 16u8, 1.0f32) }
+pub fn col_border() -> ui.Color { ui.Color.srgb(48u8, 57u8, 76u8, 1.0f32) }
+pub fn col_border_hi() -> ui.Color { ui.Color.srgb(74u8, 92u8, 122u8, 1.0f32) }
+pub fn col_text() -> ui.Color { ui.Color.srgb(236u8, 241u8, 249u8, 1.0f32) }
+pub fn col_muted() -> ui.Color { ui.Color.srgb(152u8, 166u8, 190u8, 1.0f32) }
+pub fn col_dim() -> ui.Color { ui.Color.srgb(112u8, 126u8, 150u8, 1.0f32) }
+pub fn col_cyan() -> ui.Color { ui.Color.srgb(104u8, 218u8, 255u8, 1.0f32) }
+pub fn col_amber() -> ui.Color { ui.Color.srgb(246u8, 196u8, 102u8, 1.0f32) }
+pub fn col_mint() -> ui.Color { ui.Color.srgb(108u8, 232u8, 182u8, 1.0f32) }
+pub fn col_coral() -> ui.Color { ui.Color.srgb(252u8, 114u8, 114u8, 1.0f32) }
+pub fn col_violet() -> ui.Color { ui.Color.srgb(176u8, 146u8, 255u8, 0.72f32) }
+pub fn col_backdrop() -> ui.Color { ui.Color.srgb(6u8, 8u8, 12u8, 0.74f32) }
+
+pub fn font_title() -> ui.Font {
+    ui.Font { size_pt: 15.0f32, face: ui.FACE_SEMIBOLD, explicit_face: true, ..ui.Font.body() }
+}
+
+pub fn font_heading() -> ui.Font {
+    ui.Font { size_pt: 12.5f32, face: ui.FACE_SEMIBOLD, explicit_face: true, ..ui.Font.body() }
+}
+
+pub fn font_body() -> ui.Font {
+    ui.Font { size_pt: 12.0f32, face: ui.FACE_REGULAR, explicit_face: true, ..ui.Font.body() }
+}
+
+pub fn font_caption() -> ui.Font {
+    ui.Font { size_pt: 11.0f32, face: ui.FACE_REGULAR, explicit_face: true, ..ui.Font.body() }
+}
+
+pub fn font_mono() -> ui.Font {
+    ui.Font { size_pt: 11.5f32, face: ui.FACE_TABULAR_MONO, explicit_face: true, ..ui.Font.body() }
+}
+
+pub fn font_metric() -> ui.Font {
+    ui.Font { size_pt: 17.0f32, face: ui.FACE_TABULAR_MONO, explicit_face: true, ..ui.Font.body() }
+}
+
+pub fn fmt_fixed(v: f64, decimals: u64) -> str {
+    if !std.f64.is_finite(v) {
+        return "—"
+    }
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    if decimals == 0u64 {
+        let n = std.f64.round(a).to_u64()
+        return if neg { "-$n" } else { "$n" }
+    }
+    let scale = if decimals == 1u64 { 10.0 }
+                else if decimals == 2u64 { 100.0 }
+                else if decimals == 3u64 { 1000.0 }
+                else { 10000.0 }
+    let sc_u = if decimals == 1u64 { 10u64 }
+               else if decimals == 2u64 { 100u64 }
+               else if decimals == 3u64 { 1000u64 }
+               else { 10000u64 }
+    let total = std.f64.round(a * scale).to_u64()
+    let whole = total / sc_u
+    let frac = total % sc_u
+    let fstr = if decimals == 1u64 {
+        "$frac"
+    } else if decimals == 2u64 {
+        if frac < 10u64 { "0$frac" } else { "$frac" }
+    } else if decimals == 3u64 {
+        if frac < 10u64 { "00$frac" } else if frac < 100u64 { "0$frac" } else { "$frac" }
+    } else {
+        if frac < 10u64 { "000$frac" } else if frac < 100u64 { "00$frac" } else if frac < 1000u64 { "0$frac" } else { "$frac" }
+    }
+    if neg { "-$whole.$fstr" } else { "$whole.$fstr" }
+}
+
+pub fn fmt_signed(v: f64, decimals: u64) -> str {
+    if !std.f64.is_finite(v) {
+        return "—"
+    }
+    if v >= 0.0 {
+        "+${fmt_fixed(v, decimals)}"
+    } else {
+        fmt_fixed(v, decimals)
+    }
+}
+
+pub fn fmt_hkl(h: bloodstone_core.Hkl) -> str {
+    "(${h.h} ${h.k} ${h.l})"
+}
+
+pub fn draw_metric_tile<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: str,
+    accent: ui.Color,
+) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_card_bg())
+        border: .Some(col_border())
+        border_w: 1.0f32
+        radius: 6.0f32
+        pad: ui.Insets.all(8.0f32)
+    })
+    let lbl_st = v.style(ui.Style { color: .Some(col_muted()), font: font_caption() })
+    let val_st = v.style(ui.Style { color: .Some(accent), font: font_metric() })
+    v.col(key, ui.Box { w: .Fill, gap: 2.0f32, style: card_st }) { mut v =>
+        v.text("lbl", label, lbl_st)
+        v.text("val", value, val_st)
+    }
+}
+
+pub fn draw_section_label<Msg>(mut v: ui.View<Msg>, key: str, label: str) {
+    let st = v.style(ui.Style { color: .Some(col_muted()), font: font_heading() })
+    v.text(key, label, st)
+}

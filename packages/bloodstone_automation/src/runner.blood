@@ -1,0 +1,476 @@
+namespace bloodstone_automation
+
+pub struct FrameAccumulator {
+    pub width: u32
+    pub height: u32
+    pub counts: std.Vec<i32>
+    pub n_frames: u64
+    pub total_exposure_s: f64
+    pub threshold_kev: f64
+}
+
+pub fn FrameAccumulator.new(width: u32, height: u32, threshold_kev: f64) -> FrameAccumulator {
+    let n = width.to_u64() * height.to_u64()
+    let counts = std.Vec.with_capacity<i32>(n)
+    for _ in 0..n { counts.push(0i32) }
+    FrameAccumulator {
+        width: width,
+        height: height,
+        counts: counts,
+        n_frames: 0u64,
+        total_exposure_s: 0.0,
+        threshold_kev: threshold_kev,
+    }
+}
+
+pub fn FrameAccumulator.add_frame(mut acc: FrameAccumulator, frame: bloodstone_hardware.AcquiredFrame) {
+    if acc.n_frames == 0u64 {
+        acc.width = frame.width
+        acc.height = frame.height
+        acc.counts = frame.counts.clone()
+        acc.threshold_kev = frame.threshold_kev
+    } else {
+        let n = if acc.counts.len() < frame.counts.len() { acc.counts.len() } else { frame.counts.len() }
+        for i in 0..n {
+            let a = acc.counts[i]
+            let b = frame.counts[i]
+            if a < 0i32 || b < 0i32 {
+                acc.counts[i] = -1i32
+            } else {
+                let sum = a.to_i64() + b.to_i64()
+                acc.counts[i] = if sum > 2147483647i64 { 2147483647i32 } else { sum.to_i32() }
+            }
+        }
+    }
+    acc.n_frames = acc.n_frames + 1u64
+    acc.total_exposure_s = acc.total_exposure_s + frame.exposure_s
+}
+
+pub fn FrameAccumulator.snapshot(acc: FrameAccumulator) -> bloodstone_hardware.AcquiredFrame {
+    bloodstone_hardware.AcquiredFrame {
+        width: acc.width,
+        height: acc.height,
+        counts: acc.counts.clone(),
+        exposure_s: acc.total_exposure_s,
+        threshold_kev: acc.threshold_kev,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct CalibrationQuality {
+    pub min_matches: u64
+    pub max_rms_px: f64
+}
+
+pub fn CalibrationQuality.default() -> CalibrationQuality {
+    CalibrationQuality { min_matches: 8u64, max_rms_px: 2.5 }
+}
+
+pub struct SweepRunResult {
+    pub slot_id: Option<str>
+    pub sample_id: str
+    pub material_name: str
+    pub surface_hkl: bloodstone_core.Hkl
+    pub plan_name: str
+    pub points_acquired: u64
+    pub fit: Option<bloodstone_analysis.GlobalFitResult>
+    pub error: Option<str>
+    pub last_frame: Option<bloodstone_hardware.AcquiredFrame>
+    pub last_detected: std.Vec<bloodstone_analysis.DetectedSpot>
+}
+
+pub enum RunEvent {
+    SlotStarted { coord: Option<SlotCoord>, sample_id: str, slot_index: u64, total_slots: u64 }
+    Moving { point_index: u64, total_points: u64, axis: bloodstone_hardware.Axis, target: f64 }
+    FrameProgress { point_index: u64, total_points: u64, elapsed_s: f64, target_s: f64, frame: bloodstone_hardware.AcquiredFrame }
+    PointComplete { point_index: u64, total_points: u64, pose: bloodstone_hardware.StagePose, detected_count: u64, frame: bloodstone_hardware.AcquiredFrame, n_frames: u64 }
+    Fitting { sample_id: str }
+    RigCalibrated { coord: SlotCoord, detector: bloodstone_core.DetectorGeometry, rms_px: f64, matches: u64 }
+    SlotFinished { coord: Option<SlotCoord>, result: SweepRunResult }
+    BatchFinished { results: std.Vec<SweepRunResult> }
+    Aborted { reason: str }
+}
+
+priv fn make_sweep_err(
+    slot_id: Option<str>,
+    sample_id: str,
+    material_name: str,
+    surface_hkl: bloodstone_core.Hkl,
+    plan_name: str,
+    msg: str,
+    points: u64,
+    frame: Option<bloodstone_hardware.AcquiredFrame>,
+    det: std.Vec<bloodstone_analysis.DetectedSpot>,
+) -> SweepRunResult {
+    SweepRunResult {
+        slot_id: slot_id.clone(),
+        sample_id: sample_id.clone(),
+        material_name: material_name.clone(),
+        surface_hkl: surface_hkl,
+        plan_name: plan_name.clone(),
+        points_acquired: points,
+        fit: .None,
+        error: .Some(msg.clone()),
+        last_frame: frame.clone(),
+        last_detected: det.clone(),
+    }
+}
+
+priv fn execute_sweep_inner(
+    mut rig: bloodstone_hardware.ActiveRig,
+    plan: SweepPlan,
+    slot_id: Option<str>,
+    sample_id: str,
+    material_name: str,
+    crystal: bloodstone_core.Crystal,
+    initial_orientation: bloodstone_core.SampleOrientation,
+    initial_detector: bloodstone_core.DetectorGeometry,
+    proj_cfg: bloodstone_core.ProjectionConfig,
+    finder_cfg: bloodstone_analysis.SpotFinderConfig,
+    mask_override: Option<bloodstone_analysis.FitMask>,
+    should_stop: || -> bool,
+    on_event: |RunEvent| -> (),
+) -> SweepRunResult needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let raw_points = match plan.points_deg() {
+        .Ok(pts) => pts
+        .Err(err) => return make_sweep_err(slot_id, sample_id, material_name, initial_orientation.surface_hkl, plan.name, err, 0u64, .None, std.Vec.new<bloodstone_analysis.DetectedSpot>())
+    }
+    match rig.set_threshold_kev(plan.threshold_kev) {
+        .Ok(_) => ()
+        .Err(err) => return make_sweep_err(slot_id, sample_id, material_name, initial_orientation.surface_hkl, plan.name, err.describe(), 0u64, .None, std.Vec.new<bloodstone_analysis.DetectedSpot>())
+    }
+
+    let axis = plan.axis.to_axis()
+    let start_pose = match rig.pose() {
+        .Ok(p) => p
+        .Err(err) => return make_sweep_err(slot_id, sample_id, material_name, initial_orientation.surface_hkl, plan.name, err.describe(), 0u64, .None, std.Vec.new<bloodstone_analysis.DetectedSpot>())
+    }
+    let start_angle = start_pose.get(axis)
+    let is_relative = match plan.range {
+        .SymmetricDelta { delta_deg: _, step_deg: _ } => true
+        _ => false
+    }
+    let targets = std.Vec.with_capacity<f64>(raw_points.len())
+    for i in 0..raw_points.len() {
+        targets.push(if is_relative { start_angle + raw_points[i] } else { raw_points[i] })
+    }
+
+    let dims = rig.dimensions()
+    let w = dims.0
+    let h = dims.1
+    let poses = std.Vec.with_capacity<bloodstone_hardware.StagePose>(targets.len())
+    let detected_sets = std.Vec.with_capacity<std.Vec<bloodstone_analysis.DetectedSpot>>(targets.len())
+    let first_frame: Option<bloodstone_hardware.AcquiredFrame> = .None
+    let last_frame: Option<bloodstone_hardware.AcquiredFrame> = .None
+    let first_detected = std.Vec.new<bloodstone_analysis.DetectedSpot>()
+    let est_cx = initial_detector.beam_center_x_px
+    let est_cy = initial_detector.beam_center_y_px
+    let total_points = targets.len()
+
+    for pi in 0..total_points {
+        if should_stop() {
+            let _ = rig.stop_all()
+            on_event(.Aborted { reason: "Stopped by operator" })
+            return make_sweep_err(slot_id, sample_id, material_name, initial_orientation.surface_hkl, plan.name, "Aborted by operator", pi, last_frame, first_detected)
+        }
+        let target = targets[pi]
+        on_event(.Moving { point_index: pi, total_points: total_points, axis: axis, target: target })
+        match rig.move_absolute(axis, target) {
+            .Ok(_) => ()
+            .Err(err) => {
+                let _ = rig.stop_all()
+                return make_sweep_err(slot_id, sample_id, material_name, initial_orientation.surface_hkl, plan.name, err.describe(), pi, last_frame, first_detected)
+            }
+        }
+        let pose = match rig.pose() {
+            .Ok(p) => p
+            .Err(err) => return make_sweep_err(slot_id, sample_id, material_name, initial_orientation.surface_hkl, plan.name, err.describe(), pi, last_frame, first_detected)
+        }
+
+        let acc = FrameAccumulator.new(w, h, plan.threshold_kev)
+        let frame_s = bloodstone_core.max_f64(plan.frame_exposure_s, 0.05)
+        let target_s = bloodstone_core.max_f64(plan.total_exposure_s, frame_s)
+
+        while acc.total_exposure_s + 1.0e-4 < target_s {
+            if should_stop() {
+                let _ = rig.stop_all()
+                on_event(.Aborted { reason: "Stopped by operator" })
+                return make_sweep_err(slot_id, sample_id, material_name, initial_orientation.surface_hkl, plan.name, "Aborted by operator", pi, last_frame, first_detected)
+            }
+            let remaining = bloodstone_core.max_f64(target_s - acc.total_exposure_s, 0.01)
+            let sub_exp = bloodstone_core.min_f64(frame_s, remaining)
+            let sub_frame = match rig.acquire_frame(sub_exp) {
+                .Ok(f) => f
+                .Err(err) => return make_sweep_err(slot_id, sample_id, material_name, initial_orientation.surface_hkl, plan.name, err.describe(), pi, last_frame, first_detected)
+            }
+            acc.add_frame(sub_frame)
+            on_event(.FrameProgress {
+                point_index: pi,
+                total_points: total_points,
+                elapsed_s: acc.total_exposure_s,
+                target_s: target_s,
+                frame: acc.snapshot(),
+            })
+        }
+
+        let n_frames = acc.n_frames
+        let frame = acc.snapshot()
+        let bc = bloodstone_analysis.estimate_beam_center_masked(frame.width, frame.height, frame.counts.view_of(), plan.analysis_mask)
+        let spots = bloodstone_analysis.find_spots_masked(frame.width, frame.height, frame.counts.view_of(), bc.0, bc.1, finder_cfg, plan.analysis_mask).0
+        on_event(.PointComplete {
+            point_index: pi,
+            total_points: total_points,
+            pose: pose,
+            detected_count: spots.len(),
+            frame: frame.clone(),
+            n_frames: n_frames,
+        })
+
+        if pi == 0u64 {
+            est_cx = bc.0
+            est_cy = bc.1
+            first_frame = .Some(frame.clone())
+            first_detected = spots.clone()
+        }
+        last_frame = .Some(frame)
+        poses.push(pose)
+        detected_sets.push(spots)
+    }
+
+    if total_points > 1u64 {
+        let _ = rig.move_absolute(axis, start_angle)
+    }
+
+    let rep_frame: Option<bloodstone_hardware.AcquiredFrame> = match first_frame {
+        .Some(f) => .Some(f)
+        .None => last_frame
+    }
+
+    let fit_mask = match mask_override {
+        .Some(m) => m
+        .None => match plan.fit_mode {
+            .AcquireOnly => {
+                return SweepRunResult {
+                    slot_id: slot_id.clone(),
+                    sample_id: sample_id.clone(),
+                    material_name: material_name.clone(),
+                    surface_hkl: initial_orientation.surface_hkl,
+                    plan_name: plan.name.clone(),
+                    points_acquired: poses.len(),
+                    fit: .None,
+                    error: .None,
+                    last_frame: rep_frame,
+                    last_detected: first_detected,
+                }
+            }
+            .Full8Dof => bloodstone_analysis.FitMask.global_sweep_full()
+            .SampleOnlyCalibrated => bloodstone_analysis.FitMask.single_shot_calibrated()
+        }
+    }
+
+    on_event(.Fitting { sample_id: sample_id.clone() })
+
+    let sweep_inputs = std.Vec.with_capacity<bloodstone_analysis.SweepFrameInput>(poses.len())
+    for i in 0..poses.len() {
+        let p = poses[i]
+        sweep_inputs.push(bloodstone_analysis.SweepFrameInput {
+            detected: detected_sets[i].clone(),
+            stage_az_rad: bloodstone_core.deg_to_rad(p.az_deg),
+            stage_tip_rad: bloodstone_core.deg_to_rad(p.tip_deg),
+            stage_tilt_rad: bloodstone_core.deg_to_rad(p.tilt_deg),
+        })
+    }
+
+    let init_det = if fit_mask.beam_center_x_px || fit_mask.beam_center_y_px {
+        bloodstone_core.DetectorGeometry { beam_center_x_px: est_cx, beam_center_y_px: est_cy, ..initial_detector }
+    } else {
+        initial_detector
+    }
+
+    match bloodstone_analysis.fit_sweep(crystal, initial_orientation, init_det, proj_cfg, sweep_inputs.view_of(), fit_mask) {
+        .Ok(fit) => SweepRunResult {
+            slot_id: slot_id.clone(),
+            sample_id: sample_id.clone(),
+            material_name: material_name.clone(),
+            surface_hkl: initial_orientation.surface_hkl,
+            plan_name: plan.name.clone(),
+            points_acquired: poses.len(),
+            fit: .Some(fit),
+            error: .None,
+            last_frame: rep_frame,
+            last_detected: first_detected,
+        }
+        .Err(_) => make_sweep_err(slot_id, sample_id, material_name, initial_orientation.surface_hkl, plan.name, "insufficient spot matches for fit", poses.len(), rep_frame, first_detected)
+    }
+}
+
+pub fn execute_sweep(
+    mut rig: bloodstone_hardware.ActiveRig,
+    plan: SweepPlan,
+    slot_id: Option<str>,
+    sample_id: str,
+    material_name: str,
+    crystal: bloodstone_core.Crystal,
+    initial_orientation: bloodstone_core.SampleOrientation,
+    initial_detector: bloodstone_core.DetectorGeometry,
+    proj_cfg: bloodstone_core.ProjectionConfig,
+    finder_cfg: bloodstone_analysis.SpotFinderConfig,
+    should_stop: || -> bool,
+    on_event: |RunEvent| -> (),
+) -> SweepRunResult needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    execute_sweep_inner(
+        mut rig, plan, slot_id, sample_id, material_name, crystal,
+        initial_orientation, initial_detector, proj_cfg, finder_cfg,
+        .None, should_stop, on_event,
+    )
+}
+
+pub fn execute_batch(
+    mut rig: bloodstone_hardware.ActiveRig,
+    plate: SamplePlate,
+    coords: [SlotCoord],
+    plan: SweepPlan,
+    initial_detector: bloodstone_core.DetectorGeometry,
+    proj_cfg: bloodstone_core.ProjectionConfig,
+    finder_cfg: bloodstone_analysis.SpotFinderConfig,
+    should_stop: || -> bool,
+    on_event: |RunEvent| -> (),
+) -> std.Vec<SweepRunResult> needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let ordered = std.Vec.with_capacity<SlotCoord>(coords.len())
+    for i in 0..coords.len() { ordered.push(coords[i]) }
+
+    // Promote uncalibrated REF slot to front of batch automatically
+    if ordered.len() > 1u64 {
+        match plate.calibration_ref_coord() {
+            .Some(ref_coord) => {
+                let needs_cal = match plate.find_slot_index(ref_coord) {
+                    .Some(si) => plate.slots.view_of()[si].status != .Calibrated
+                    .None => false
+                }
+                if needs_cal {
+                    let pos_opt: Option<u64> = .None
+                    for i in 0..ordered.len() {
+                        if ordered[i] == ref_coord { pos_opt = .Some(i); break }
+                    }
+                    match pos_opt {
+                        .Some(pos) => {
+                            if pos > 0u64 {
+                                let reordered = std.Vec.with_capacity<SlotCoord>(ordered.len())
+                                reordered.push(ref_coord)
+                                for i in 0..ordered.len() {
+                                    if i != pos { reordered.push(ordered[i]) }
+                                }
+                                ordered = reordered
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            .None => ()
+        }
+    }
+
+    let results = std.Vec.with_capacity<SweepRunResult>(ordered.len())
+    let total_slots = ordered.len()
+    let active_det = initial_detector
+    let has_calibrated_det = false
+    let quality = CalibrationQuality.default()
+
+    for idx in 0..total_slots {
+        if should_stop() {
+            let _ = rig.stop_all()
+            on_event(.Aborted { reason: "Batch stopped by operator" })
+            break
+        }
+        let coord = ordered[idx]
+        let slot_idx = match plate.find_slot_index(coord) {
+            .Some(si) => si
+            .None => continue
+        }
+        let slot = plate.slots.view_of()[slot_idx].clone()
+        let slot_id = if plate.kind == .CustomSingle { "CUSTOM" } else { coord.id() }
+        let sample_label = if slot.sample_id.len() == 0u64 { slot_id.clone() } else { slot.sample_id.clone() }
+
+        on_event(.SlotStarted { coord: .Some(coord), sample_id: sample_label.clone(), slot_index: idx, total_slots: total_slots })
+
+        if plate.kind == .Grid {
+            let txy = plate.stage_xy_for(coord)
+            let mv_ok: Result<(), bloodstone_hardware.HardwareError> = match rig.move_absolute(.X, txy.0) {
+                .Ok(_) => match rig.move_absolute(.Y, txy.1) {
+                    .Ok(_) => .Ok(())
+                    .Err(e) => .Err(e)
+                }
+                .Err(e) => .Err(e)
+            }
+            match mv_ok {
+                .Ok(_) => ()
+                .Err(err) => {
+                    let res = make_sweep_err(.Some(slot_id), sample_label, slot.material_name, slot.surface_hkl, plan.name, err.describe(), 0u64, .None, std.Vec.new<bloodstone_analysis.DetectedSpot>())
+                    on_event(.SlotFinished { coord: .Some(coord), result: res.clone() })
+                    results.push(res)
+                    continue
+                }
+            }
+        }
+
+        let crystal = match slot.crystal {
+            .Some(c) => c
+            .None => bloodstone_core.Crystal.diamond()
+        }
+        let init_orient = bloodstone_core.SampleOrientation {
+            azimuth_rad: bloodstone_core.deg_to_rad(slot.initial_azimuth_deg),
+            ..bloodstone_core.SampleOrientation.nominal(slot.surface_hkl)
+        }
+        let is_ref_calib = slot.is_calibration_ref && plan.fit_mode != .AcquireOnly
+        let mask_ov: Option<bloodstone_analysis.FitMask> = if is_ref_calib {
+            .Some(bloodstone_analysis.FitMask.reference_wafer_calib(false))
+        } else if has_calibrated_det && plan.fit_mode != .AcquireOnly {
+            .Some(bloodstone_analysis.FitMask.sample_on_calibrated_rig(false))
+        } else {
+            .None
+        }
+
+        let mat_name = if slot.material_name.len() == 0u64 { "Empty" } else { slot.material_name }
+        let res = execute_sweep_inner(
+            mut rig, plan, .Some(slot_id), sample_label, mat_name, crystal,
+            init_orient, active_det, proj_cfg, finder_cfg, mask_ov, should_stop, on_event,
+        )
+
+        let abort_reason: Option<str> = .None
+        if is_ref_calib {
+            match res.fit {
+                .Some(fit) => {
+                    if fit.total_matches >= quality.min_matches && fit.rms_residual_px <= quality.max_rms_px {
+                        active_det = fit.detector
+                        has_calibrated_det = true
+                        on_event(.RigCalibrated { coord: coord, detector: fit.detector, rms_px: fit.rms_residual_px, matches: fit.total_matches })
+                    } else {
+                        let msg = "Calibration on ${coord.id()} rejected (matches=${fit.total_matches}, RMS=${fit.rms_residual_px} px)"
+                        res.error = .Some(msg.clone())
+                        if total_slots > 1u64 { abort_reason = .Some(msg) }
+                    }
+                }
+                .None => {
+                    let msg = "Calibration on ${coord.id()} failed"
+                    if total_slots > 1u64 { abort_reason = .Some(msg) }
+                }
+            }
+        }
+
+        on_event(.SlotFinished { coord: .Some(coord), result: res.clone() })
+        results.push(res)
+
+        match abort_reason {
+            .Some(reason) => {
+                on_event(.Aborted { reason: reason })
+                break
+            }
+            .None => ()
+        }
+        if should_stop() { break }
+    }
+
+    on_event(.BatchFinished { results: results.clone() })
+    results
+}

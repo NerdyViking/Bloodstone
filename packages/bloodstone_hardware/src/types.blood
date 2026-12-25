@@ -1,0 +1,211 @@
+namespace bloodstone_hardware
+
+@derive(Copy, Eq, Hash, std.Json)
+pub enum Axis {
+    X
+    Y
+    Az
+    Tip
+    Tilt
+}
+
+pub fn Axis.index(axis: Axis) -> u64 {
+    match axis {
+        .X => 0u64
+        .Y => 1u64
+        .Az => 2u64
+        .Tip => 3u64
+        .Tilt => 4u64
+    }
+}
+
+pub fn Axis.from_index(idx: u64) -> Axis {
+    if idx == 0u64 { .X }
+    else if idx == 1u64 { .Y }
+    else if idx == 2u64 { .Az }
+    else if idx == 3u64 { .Tip }
+    else { .Tilt }
+}
+
+pub fn Axis.label(axis: Axis) -> str {
+    match axis {
+        .X => "X"
+        .Y => "Y"
+        .Az => "Az"
+        .Tip => "Tip"
+        .Tilt => "Tilt"
+    }
+}
+
+pub fn Axis.unit(axis: Axis) -> str {
+    match axis {
+        .X => "mm"
+        .Y => "mm"
+        .Az => "deg"
+        .Tip => "deg"
+        .Tilt => "deg"
+    }
+}
+
+pub fn Axis.is_linear(axis: Axis) -> bool {
+    match axis {
+        .X => true
+        .Y => true
+        _ => false
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct StagePose {
+    pub x_mm: f64
+    pub y_mm: f64
+    pub az_deg: f64
+    pub tip_deg: f64
+    pub tilt_deg: f64
+}
+
+pub fn StagePose.default() -> StagePose {
+    StagePose { x_mm: 0.0, y_mm: 0.0, az_deg: 0.0, tip_deg: 0.0, tilt_deg: 0.0 }
+}
+
+pub fn StagePose.get(pose: StagePose, axis: Axis) -> f64 {
+    match axis {
+        .X => pose.x_mm
+        .Y => pose.y_mm
+        .Az => pose.az_deg
+        .Tip => pose.tip_deg
+        .Tilt => pose.tilt_deg
+    }
+}
+
+pub fn StagePose.with_axis(pose: StagePose, axis: Axis, value: f64) -> StagePose {
+    match axis {
+        .X => StagePose { x_mm: value, ..pose }
+        .Y => StagePose { y_mm: value, ..pose }
+        .Az => StagePose { az_deg: value, ..pose }
+        .Tip => StagePose { tip_deg: value, ..pose }
+        .Tilt => StagePose { tilt_deg: value, ..pose }
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct AxisLimits {
+    pub min: f64
+    pub max: f64
+}
+
+pub fn AxisLimits.contains(lim: AxisLimits, value: f64) -> bool {
+    value >= lim.min && value <= lim.max
+}
+
+@derive(Eq, std.Json)
+pub struct RigConfig {
+    pub pilatus_host: str
+    pub pilatus_port: u16
+    pub nfs_mount_dir: str
+    pub pilatus_timeout_pad_s: f64
+    pub zaber_port: str
+    pub zaber_serials: std.Vec<u32>
+    pub zaber_home_enabled: std.Vec<bool>
+    pub zaber_max_speed: std.Vec<f64>
+    pub zaber_steps_per_unit: std.Vec<Option<f64>>
+    pub center_pose: StagePose
+    pub soft_limits: std.Vec<Option<AxisLimits>>
+}
+
+pub fn RigConfig.default() -> RigConfig {
+    let serials = std.Vec.with_capacity<u32>(5u64)
+    serials.push(150844u32)
+    serials.push(150968u32)
+    serials.push(151049u32)
+    serials.push(148439u32)
+    serials.push(150967u32)
+
+    // Faulty X limit switch (#150844): auto-homing disabled on X by default.
+    let home_en = std.Vec.with_capacity<bool>(5u64)
+    home_en.push(false)
+    home_en.push(true)
+    home_en.push(true)
+    home_en.push(true)
+    home_en.push(true)
+
+    let speeds = std.Vec.with_capacity<f64>(5u64)
+    for _ in 0..5 { speeds.push(3.0) }
+
+    let spu = std.Vec.with_capacity<Option<f64>>(5u64)
+    for _ in 0..5 { spu.push(.None) }
+
+    let lims = std.Vec.with_capacity<Option<AxisLimits>>(5u64)
+    for _ in 0..5 { lims.push(.None) }
+
+    RigConfig {
+        pilatus_host: "192.168.100.4",
+        pilatus_port: 41234u16,
+        nfs_mount_dir: "/Volumes/pilatus",
+        pilatus_timeout_pad_s: 10.0,
+        zaber_port: "/dev/cu.usbserial-AQ04K304",
+        zaber_serials: serials,
+        zaber_home_enabled: home_en,
+        zaber_max_speed: speeds,
+        zaber_steps_per_unit: spu,
+        center_pose: StagePose { x_mm: 25.0, y_mm: 20.0, az_deg: 0.0, tip_deg: 10.0, tilt_deg: 7.0 },
+        soft_limits: lims,
+    }
+}
+
+pub fn RigConfig.save_json(cfg: RigConfig, path: str) -> Result<(), HardwareError> needs { std.sys.Fs } {
+    let text = std.json.encode_pretty(cfg)
+    let w_opt: Option<()> = try std.sys.Fs.write(path, std.bytes.of_str(text))
+    match w_opt {
+        .Some(_) => .Ok(())
+        .None => .Err(.Io("failed to write rig config: $path"))
+    }
+}
+
+pub fn RigConfig.load_json(path: str) -> Result<RigConfig, HardwareError> needs { std.sys.Fs } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let text = match text_opt {
+        .Some(t) => t
+        .None => return .Err(.Io("failed to read rig config: $path"))
+    }
+    match try std.json.decode<RigConfig>(text) {
+        .Ok(c) => .Ok(c)
+        .Err(_) => .Err(.Io("failed to parse rig config JSON: $path"))
+    }
+}
+
+@derive(Eq, std.Json)
+pub enum HardwareError {
+    SoftLimitExceeded { axis: Axis, target: f64, limits: AxisLimits }
+    OutOfTolerance { axis: Axis, target: f64, actual: f64 }
+    NotConnected
+    Aborted
+    Io(str)
+}
+
+pub fn HardwareError.describe(err: HardwareError) -> str {
+    match err {
+        .SoftLimitExceeded { axis, target, limits } => {
+            let lbl = axis.label()
+            let u = axis.unit()
+            "axis $lbl target $target $u exceeds soft limits [${limits.min}, ${limits.max}]"
+        }
+        .OutOfTolerance { axis, target, actual } => {
+            let lbl = axis.label()
+            let u = axis.unit()
+            "axis $lbl stopped at $actual $u (target $target $u)"
+        }
+        .NotConnected => "hardware not connected"
+        .Aborted => "operation aborted"
+        .Io(msg) => "hardware I/O error: $msg"
+    }
+}
+
+@derive(std.Json)
+pub struct AcquiredFrame {
+    pub width: u32
+    pub height: u32
+    pub counts: std.Vec<i32>
+    pub exposure_s: f64
+    pub threshold_kev: f64
+}

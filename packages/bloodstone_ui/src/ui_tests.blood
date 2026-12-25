@@ -1,0 +1,68 @@
+namespace bloodstone_ui
+
+test "Full Blood studio renders Plate Setup, all 5 tabs, Hardware modal, and Data Browser via FakeShell" {
+    provide { std.sys.MemFs(), std.sys.Net.Live, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let s = new_app_state()
+        let w = ui.Scene.open<AppMsg>(2048u64, 1360.0f32, 820.0f32)
+        let sh = ui.FakeShell {}
+
+        // 1. Default Workspace / Live tab
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+        assert sh.presented == 1u64
+        assert s.detected_spots.len() >= 10u64
+
+        // 2. Switch across all 5 tabs and verify clean layout
+        let cmds = ui.Cmds.new<AppMsg>()
+        for idx in 0..5 {
+            handle_msg(mut s, .SelectTab(idx), mut cmds)
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+        }
+        assert sh.presented == 6u64
+
+        // 3. Plate Setup screen + Enter Studio
+        handle_msg(mut s, .SetScreen(.PlateSetup), mut cmds)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+        handle_msg(mut s, .EnterStudio, mut cmds)
+        assert s.screen == .Workspace
+
+        // 4. Hardware modal + faulty X homing guard
+        handle_msg(mut s, .ToggleHardwareModal, mut cmds)
+        assert s.show_hardware_modal
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+        handle_msg(mut s, .HomeAxis(.X), mut cmds)
+        assert s.status_is_err
+        handle_msg(mut s, .ZeroAxisHere(.X), mut cmds)
+        assert !s.status_is_err
+        handle_msg(mut s, .ToggleHardwareModal, mut cmds)
+
+        // 5. Fiducials + 4-pt Azimuth Sweep Fit recovers Diamond A1 miscut (~0.42 deg)
+        handle_msg(mut s, .CalibrateFiducials, mut cmds)
+        handle_msg(mut s, .RunSingleSweep, mut cmds)
+        match s.last_fit {
+            .Some(fit) => {
+                assert std.f64.abs(fit.miscut_deg.value - 0.42) < 0.03
+                assert fit.rms_residual_px < 0.3
+            }
+            .None => assert false
+        }
+
+        // 6. Verify GPU overlay mesh builds rings + boxes + quiver + zone conics
+        s.overlays.show_zones = true
+        let tf = compute_viewport_transform(920.0f32, 580.0f32, s.det_w.to_u64(), s.det_h.to_u64(), 1.0f32, 0.0f32, 0.0f32)
+        let tris = build_viewport_tris(s, tf)
+        assert tris.len() > 400u64
+
+        // 7. Data Browser drawer renders cleanly under MemFs
+        let _ = try std.sys.Fs.make_dir_all("/ws_ui")
+        s.workspace_dir = "/ws_ui"
+        handle_msg(mut s, .SaveCurrentFrameTiff, mut cmds)
+        handle_msg(mut s, .ToggleBrowserDrawer, mut cmds)
+        assert s.show_browser
+        assert s.workspace_entries.len() == 1u64
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+    }
+}

@@ -1,0 +1,222 @@
+namespace bloodstone_core
+
+// General triclinic unit cell parameters (lengths in Angstroms, angles in degrees).
+@derive(Copy, Eq, std.Json)
+pub struct Lattice {
+    pub a: f64
+    pub b: f64
+    pub c: f64
+    pub alpha_deg: f64
+    pub beta_deg: f64
+    pub gamma_deg: f64
+}
+
+pub fn Lattice.cubic(a: f64) -> Lattice {
+    Lattice { a: a, b: a, c: a, alpha_deg: 90.0, beta_deg: 90.0, gamma_deg: 90.0 }
+}
+
+pub fn Lattice.hexagonal(a: f64, c: f64) -> Lattice {
+    Lattice { a: a, b: a, c: c, alpha_deg: 90.0, beta_deg: 90.0, gamma_deg: 120.0 }
+}
+
+pub fn Lattice.volume(lat: Lattice) -> f64 {
+    let ca = std.f64.cos(deg_to_rad(lat.alpha_deg))
+    let cb = std.f64.cos(deg_to_rad(lat.beta_deg))
+    let cg = std.f64.cos(deg_to_rad(lat.gamma_deg))
+    let disc = max_f64(1.0 - ca * ca - cb * cb - cg * cg + 2.0 * ca * cb * cg, 0.0)
+    lat.a * lat.b * lat.c * std.f64.sqrt(disc)
+}
+
+pub fn Lattice.metric_tensor(lat: Lattice) -> Mat3 {
+    let ca = std.f64.cos(deg_to_rad(lat.alpha_deg))
+    let cb = std.f64.cos(deg_to_rad(lat.beta_deg))
+    let cg = std.f64.cos(deg_to_rad(lat.gamma_deg))
+    Mat3 {
+        m00: lat.a * lat.a,
+        m01: lat.a * lat.b * cg,
+        m02: lat.a * lat.c * cb,
+        m10: lat.a * lat.b * cg,
+        m11: lat.b * lat.b,
+        m12: lat.b * lat.c * ca,
+        m20: lat.a * lat.c * cb,
+        m21: lat.b * lat.c * ca,
+        m22: lat.c * lat.c,
+    }
+}
+
+// Busing-Levy reciprocal-lattice matrix B (Angstrom^-1), without 2*pi factor.
+// g = B * [h, k, l]^T yields d_hkl = 1 / ||g||.
+pub fn Lattice.b_matrix(lat: Lattice) -> Mat3 {
+    let sc_a = std.f64.sin_cos(deg_to_rad(lat.alpha_deg))
+    let sc_b = std.f64.sin_cos(deg_to_rad(lat.beta_deg))
+    let sc_g = std.f64.sin_cos(deg_to_rad(lat.gamma_deg))
+    let sa = sc_a.0
+    let ca = sc_a.1
+    let sb = sc_b.0
+    let cb = sc_b.1
+    let sg = sc_g.0
+    let cg = sc_g.1
+
+    let v = lat.volume()
+    let a_star = lat.b * lat.c * sa / v
+    let b_star = lat.a * lat.c * sb / v
+    let c_star = lat.a * lat.b * sg / v
+
+    let cos_beta_star = clamp_f64((ca * cg - cb) / (sa * sg), -1.0, 1.0)
+    let cos_gamma_star = clamp_f64((ca * cb - cg) / (sa * sb), -1.0, 1.0)
+    let sin_beta_star = std.f64.sqrt(max_f64(1.0 - cos_beta_star * cos_beta_star, 0.0))
+    let sin_gamma_star = std.f64.sqrt(max_f64(1.0 - cos_gamma_star * cos_gamma_star, 0.0))
+
+    Mat3 {
+        m00: a_star,
+        m01: b_star * cos_gamma_star,
+        m02: c_star * cos_beta_star,
+        m10: 0.0,
+        m11: b_star * sin_gamma_star,
+        m12: -c_star * sin_beta_star * ca,
+        m20: 0.0,
+        m21: 0.0,
+        m22: 1.0 / lat.c,
+    }
+}
+
+// Direct-lattice basis matrix A (Angstroms) satisfying B^T * A = I.
+pub fn Lattice.a_matrix(lat: Lattice) -> Mat3 {
+    match lat.b_matrix().transpose().try_inverse() {
+        .Some(inv) => inv
+        .None => Mat3.identity()
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct AtomSite {
+    pub element: str
+    pub z: f64
+    pub fx: f64
+    pub fy: f64
+    pub fz: f64
+}
+
+@derive(Eq, std.Json)
+pub struct Crystal {
+    pub name: str
+    pub lattice: Lattice
+    pub basis: std.Vec<AtomSite>
+}
+
+priv fn make_diamond_cubic_basis(element: str, z: f64) -> std.Vec<AtomSite> {
+    let out = std.Vec.with_capacity<AtomSite>(8u64)
+    out.push(AtomSite { element: element.clone(), z: z, fx: 0.0, fy: 0.0, fz: 0.0 })
+    out.push(AtomSite { element: element.clone(), z: z, fx: 0.0, fy: 0.5, fz: 0.5 })
+    out.push(AtomSite { element: element.clone(), z: z, fx: 0.5, fy: 0.0, fz: 0.5 })
+    out.push(AtomSite { element: element.clone(), z: z, fx: 0.5, fy: 0.5, fz: 0.0 })
+    out.push(AtomSite { element: element.clone(), z: z, fx: 0.25, fy: 0.25, fz: 0.25 })
+    out.push(AtomSite { element: element.clone(), z: z, fx: 0.25, fy: 0.75, fz: 0.75 })
+    out.push(AtomSite { element: element.clone(), z: z, fx: 0.75, fy: 0.25, fz: 0.75 })
+    out.push(AtomSite { element: element.clone(), z: z, fx: 0.75, fy: 0.75, fz: 0.25 })
+    out
+}
+
+pub fn Crystal.diamond() -> Crystal {
+    Crystal {
+        name: "Diamond",
+        lattice: Lattice.cubic(3.5668),
+        basis: make_diamond_cubic_basis("C", 6.0),
+    }
+}
+
+pub fn Crystal.silicon() -> Crystal {
+    Crystal {
+        name: "Silicon",
+        lattice: Lattice.cubic(5.4309),
+        basis: make_diamond_cubic_basis("Si", 14.0),
+    }
+}
+
+pub fn Crystal.germanium() -> Crystal {
+    Crystal {
+        name: "Germanium",
+        lattice: Lattice.cubic(5.6579),
+        basis: make_diamond_cubic_basis("Ge", 32.0),
+    }
+}
+
+priv const SAPPHIRE_CIF: str = "data_sapphire\n_chemical_name_common Sapphire\n_chemical_formula_sum 'Al2 O3'\n_cell_length_a 4.758\n_cell_length_b 4.758\n_cell_length_c 12.991\n_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 120\nloop_\n_space_group_symop_operation_xyz\n'x, y, z'\n'-y, x-y, z'\n'-x+y, -x, z'\n'-x, -y, -z'\n'y, -x+y, -z'\n'x-y, x, -z'\n'y, x, -z+1/2'\n'-x, -x+y, -z+1/2'\n'x-y, -y, -z+1/2'\n'-y, -x, z+1/2'\n'x, x-y, z+1/2'\n'-x+y, y, z+1/2'\n'x+2/3, y+1/3, z+1/3'\n'-y+2/3, x-y+1/3, z+1/3'\n'-x+y+2/3, -x+1/3, z+1/3'\n'-x+2/3, -y+1/3, -z+1/3'\n'y+2/3, -x+y+1/3, -z+1/3'\n'x-y+2/3, x+1/3, -z+1/3'\n'y+2/3, x+1/3, -z+5/6'\n'-x+2/3, -x+y+1/3, -z+5/6'\n'x-y+2/3, -y+1/3, -z+5/6'\n'-y+2/3, -x+1/3, z+5/6'\n'x+2/3, x-y+1/3, z+5/6'\n'-x+y+2/3, y+1/3, z+5/6'\n'x+1/3, y+2/3, z+2/3'\n'-y+1/3, x-y+2/3, z+2/3'\n'-x+y+1/3, -x+2/3, z+2/3'\n'-x+1/3, -y+2/3, -z+2/3'\n'y+1/3, -x+y+2/3, -z+2/3'\n'x-y+1/3, x+2/3, -z+2/3'\n'y+1/3, x+2/3, -z+1/6'\n'-x+1/3, -x+y+2/3, -z+1/6'\n'x-y+1/3, -y+2/3, -z+1/6'\n'-y+1/3, -x+2/3, z+1/6'\n'x+1/3, x-y+2/3, z+1/6'\n'-x+y+1/3, y+2/3, z+1/6'\nloop_\n_atom_site_label\n_atom_site_type_symbol\n_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\nAl1 Al3+ 0.0 0.0 0.352\nO1 O2- 0.306 0.0 0.25\n"
+
+pub fn Crystal.sapphire() -> Crystal {
+    match parse_cif("Sapphire", SAPPHIRE_CIF) {
+        .Ok(c) => c
+        .Err(_) => Crystal.diamond()
+    }
+}
+
+pub fn Crystal.presets() -> std.Vec<Crystal> {
+    let out = std.Vec.with_capacity<Crystal>(4u64)
+    out.push(Crystal.diamond())
+    out.push(Crystal.silicon())
+    out.push(Crystal.germanium())
+    out.push(Crystal.sapphire())
+    out
+}
+
+pub fn Crystal.by_name(name: str) -> Option<Crystal> {
+    if std.text.eq_ignore_ascii_case(name, "diamond") {
+        .Some(Crystal.diamond())
+    } else if std.text.eq_ignore_ascii_case(name, "silicon") {
+        .Some(Crystal.silicon())
+    } else if std.text.eq_ignore_ascii_case(name, "germanium") {
+        .Some(Crystal.germanium())
+    } else if std.text.eq_ignore_ascii_case(name, "sapphire") {
+        .Some(Crystal.sapphire())
+    } else {
+        .None
+    }
+}
+
+pub fn Crystal.short_tag(c: Crystal) -> str {
+    if std.text.eq_ignore_ascii_case(c.name, "diamond") {
+        "C"
+    } else if std.text.eq_ignore_ascii_case(c.name, "silicon") {
+        "Si"
+    } else if std.text.eq_ignore_ascii_case(c.name, "germanium") {
+        "Ge"
+    } else if std.text.eq_ignore_ascii_case(c.name, "sapphire") {
+        "Al2O3"
+    } else {
+        let take = if c.name.len() < 4u64 { c.name.len() } else { 4u64 }
+        let buf = std.Vec.with_capacity<u8>(take)
+        for i in 0..take {
+            buf.push(c.name.byte(i))
+        }
+        match try std.text.from_utf8(buf) {
+            .Ok(s) => s
+            .Err(_) => "Xtal"
+        }
+    }
+}
+
+pub fn Crystal.d_spacing(c: Crystal, hkl: Hkl) -> f64 {
+    let b = c.lattice.b_matrix()
+    let g = b.mul_vec(Vec3.new(hkl.h.to_f64(), hkl.k.to_f64(), hkl.l.to_f64()))
+    let norm = g.norm()
+    if norm <= 0.0 {
+        1.0e300
+    } else {
+        1.0 / norm
+    }
+}
+
+pub fn Crystal.structure_factor_sq(c: Crystal, hkl: Hkl) -> f64 {
+    let h = hkl.h.to_f64()
+    let k = hkl.k.to_f64()
+    let l = hkl.l.to_f64()
+    let re = 0.0
+    let im = 0.0
+    for site in c.basis {
+        let phase = TAU * (h * site.fx + k * site.fy + l * site.fz)
+        let sc = std.f64.sin_cos(phase)
+        re = re + site.z * sc.1
+        im = im + site.z * sc.0
+    }
+    re * re + im * im
+}

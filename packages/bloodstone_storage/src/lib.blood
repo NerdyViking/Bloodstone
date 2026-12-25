@@ -1,0 +1,10 @@
+namespace bloodstone_storage
+
+@derive(Eq)
+pub struct StorageError {
+    pub message: str
+}
+
+pub fn StorageError.new(msg: str) -> StorageError {
+    StorageError { message: msg.clone() }
+}

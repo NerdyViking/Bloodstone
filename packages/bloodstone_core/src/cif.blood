@@ -1,0 +1,708 @@
+namespace bloodstone_core
+
+@derive(Eq)
+pub struct CifError {
+    pub message: str
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn vec_to_str(out: std.Vec<u8>) -> str {
+    match try std.text.from_utf8(out) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn to_lower_ascii(s: str) -> str {
+    let n = s.len()
+    let out = std.Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        out.push(ascii_lower_byte(s.byte(i)))
+    }
+    vec_to_str(out)
+}
+
+priv fn str_slice_bytes(s: str, start: u64, end: u64) -> str {
+    let n = if end > start { end - start } else { 0u64 }
+    let out = std.Vec.with_capacity<u8>(n)
+    for i in start..end {
+        out.push(s.byte(i))
+    }
+    vec_to_str(out)
+}
+
+priv fn bytes_slice_to_str(bs: [u8], start: u64, end: u64) -> str {
+    let n = if end > start { end - start } else { 0u64 }
+    let out = std.Vec.with_capacity<u8>(n)
+    for i in start..end {
+        out.push(bs[i])
+    }
+    vec_to_str(out)
+}
+
+priv fn element_index(sym: str) -> Option<u64> {
+    let els: [str] = [
+        "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne",
+        "Na", "Mg", "Al", "Si", "P", "S", "Cl", "Ar", "K", "Ca",
+        "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
+        "Ga", "Ge", "As", "Se", "Br", "Kr", "Rb", "Sr", "Y", "Zr",
+        "Nb", "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd", "In", "Sn",
+        "Sb", "Te", "I", "Xe", "Cs", "Ba", "La", "Ce", "Pr", "Nd",
+        "Pm", "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb",
+        "Lu", "Hf", "Ta", "W", "Re", "Os", "Ir", "Pt", "Au", "Hg",
+        "Tl", "Pb", "Bi", "Po", "At", "Rn", "Fr", "Ra", "Ac", "Th",
+        "Pa", "U",
+    ]
+    for i in 0..els.len() {
+        if els[i] == sym {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn extract_two_letters(raw: str) -> (u8, u8, u64) {
+    let trimmed = std.text.trim(raw)
+    let len = trimmed.len()
+    let c0 = 0u8
+    let c1 = 0u8
+    let n = 0u64
+    for i in 0..len {
+        let b = trimmed.byte(i)
+        if is_ascii_alpha(b) {
+            if n == 0u64 {
+                c0 = b
+                n = 1u64
+            } else if n == 1u64 {
+                c1 = b
+                n = 2u64
+                break
+            }
+        } else if n > 0u64 {
+            break
+        }
+    }
+    (c0, c1, n)
+}
+
+priv fn make_sym_1(b0: u8) -> str {
+    let out = std.Vec.with_capacity<u8>(1u64)
+    out.push(ascii_upper_byte(b0))
+    vec_to_str(out)
+}
+
+priv fn make_sym_2(b0: u8, b1: u8) -> str {
+    let out = std.Vec.with_capacity<u8>(2u64)
+    out.push(ascii_upper_byte(b0))
+    out.push(ascii_lower_byte(b1))
+    vec_to_str(out)
+}
+
+pub fn atomic_number(symbol: str) -> Option<f64> {
+    let ext = extract_two_letters(symbol)
+    if ext.2 == 0u64 {
+        return .None
+    }
+    if ext.2 == 2u64 {
+        let two = make_sym_2(ext.0, ext.1)
+        match element_index(two) {
+            .Some(idx) => return .Some((idx + 1u64).to_f64())
+            .None => ()
+        }
+    }
+    let one = make_sym_1(ext.0)
+    match element_index(one) {
+        .Some(idx) => .Some((idx + 1u64).to_f64())
+        .None => .None
+    }
+}
+
+priv fn clean_element_symbol(raw: str) -> str {
+    let ext = extract_two_letters(raw)
+    if ext.2 == 0u64 {
+        return std.text.trim(raw)
+    }
+    if ext.2 == 2u64 {
+        let two = make_sym_2(ext.0, ext.1)
+        match element_index(two) {
+            .Some(_) => return two
+            .None => ()
+        }
+    }
+    make_sym_1(ext.0)
+}
+
+priv fn tokenize_cif(text: str) -> std.Vec<str> {
+    let tokens = std.Vec.new<str>()
+    let len = text.len()
+    let i = 0u64
+    let at_line_start = true
+
+    while i < len {
+        let b = text.byte(i)
+        if b == 13u8 {
+            i = i + 1u64
+            continue
+        }
+        if b == 10u8 {
+            at_line_start = true
+            i = i + 1u64
+            continue
+        }
+        if b == 32u8 || b == 9u8 {
+            at_line_start = false
+            i = i + 1u64
+            continue
+        }
+        if b == 35u8 {
+            while i < len && text.byte(i) != 10u8 {
+                i = i + 1u64
+            }
+            continue
+        }
+        if at_line_start && b == 59u8 {
+            i = i + 1u64
+            let start = i
+            let end = len
+            while i < len {
+                if text.byte(i) == 59u8 && i > start && text.byte(i - 1u64) == 10u8 {
+                    end = i
+                    i = i + 1u64
+                    break
+                }
+                i = i + 1u64
+            }
+            tokens.push(std.text.trim(str_slice_bytes(text, start, end)))
+            at_line_start = false
+            continue
+        }
+        if b == 39u8 || b == 34u8 {
+            let quote = b
+            i = i + 1u64
+            let start = i
+            while i < len {
+                let next_ws = i + 1u64 >= len
+                    || text.byte(i + 1u64) == 32u8
+                    || text.byte(i + 1u64) == 9u8
+                    || text.byte(i + 1u64) == 10u8
+                    || text.byte(i + 1u64) == 13u8
+                if text.byte(i) == quote && next_ws {
+                    break
+                }
+                i = i + 1u64
+            }
+            tokens.push(str_slice_bytes(text, start, i))
+            if i < len {
+                i = i + 1u64
+            }
+            at_line_start = false
+            continue
+        }
+        let start = i
+        while i < len && text.byte(i) != 32u8 && text.byte(i) != 9u8 && text.byte(i) != 10u8 && text.byte(i) != 13u8 {
+            i = i + 1u64
+        }
+        tokens.push(str_slice_bytes(text, start, i))
+        at_line_start = false
+    }
+    tokens
+}
+
+priv fn parse_cif_number(s: str) -> Result<f64, CifError> {
+    let trimmed = std.text.trim(s)
+    if trimmed.len() == 0u64 || trimmed == "?" || trimmed == "." {
+        return .Err(CifError { message: "missing numeric value: $s" })
+    }
+    let len = trimmed.len()
+    let cut = len
+    for i in 0..len {
+        if trimmed.byte(i) == 40u8 {
+            cut = i
+            break
+        }
+    }
+    let clean = str_slice_bytes(trimmed, 0u64, cut)
+    match try std.num.parse_f64(clean) {
+        .Ok(v) => .Ok(v)
+        .Err(_) => .Err(CifError { message: "invalid numeric value: $s" })
+    }
+}
+
+@derive(Copy)
+priv struct SymOp {
+    m00: f64, m01: f64, m02: f64, t0: f64
+    m10: f64, m11: f64, m12: f64, t1: f64
+    m20: f64, m21: f64, m22: f64, t2: f64
+}
+
+priv fn symop_identity() -> SymOp {
+    SymOp {
+        m00: 1.0, m01: 0.0, m02: 0.0, t0: 0.0,
+        m10: 0.0, m11: 1.0, m12: 0.0, t1: 0.0,
+        m20: 0.0, m21: 0.0, m22: 1.0, t2: 0.0,
+    }
+}
+
+priv fn symop_apply(op: SymOp, fx: f64, fy: f64, fz: f64) -> (f64, f64, f64) {
+    let ox = rem_euclid_1(op.m00 * fx + op.m01 * fy + op.m02 * fz + op.t0)
+    let oy = rem_euclid_1(op.m10 * fx + op.m11 * fy + op.m12 * fz + op.t1)
+    let oz = rem_euclid_1(op.m20 * fx + op.m21 * fy + op.m22 * fz + op.t2)
+    (ox, oy, oz)
+}
+
+priv fn parse_fraction_or_float(s: str) -> Result<f64, CifError> {
+    let len = s.len()
+    let slash = len
+    for i in 0..len {
+        if s.byte(i) == 47u8 {
+            slash = i
+            break
+        }
+    }
+    if slash < len {
+        let num_s = str_slice_bytes(s, 0u64, slash)
+        let den_s = str_slice_bytes(s, slash + 1u64, len)
+        let num = match try std.num.parse_f64(num_s) {
+            .Ok(v) => v
+            .Err(_) => return .Err(CifError { message: "invalid fraction numerator: $s" })
+        }
+        let den = match try std.num.parse_f64(den_s) {
+            .Ok(v) => v
+            .Err(_) => return .Err(CifError { message: "invalid fraction denominator: $s" })
+        }
+        if std.f64.abs(den) < 1.0e-12 {
+            return .Err(CifError { message: "zero denominator in symmetry term: $s" })
+        }
+        .Ok(num / den)
+    } else {
+        match try std.num.parse_f64(s) {
+            .Ok(v) => .Ok(v)
+            .Err(_) => .Err(CifError { message: "invalid number in symmetry term: $s" })
+        }
+    }
+}
+
+priv fn parse_sym_component(expr: str) -> Result<(f64, f64, f64, f64), CifError> {
+    let raw_len = expr.len()
+    let clean_buf = std.Vec.with_capacity<u8>(raw_len)
+    for k in 0..raw_len {
+        let b = expr.byte(k)
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            clean_buf.push(ascii_lower_byte(b))
+        }
+    }
+    if clean_buf.len() == 0u64 {
+        return .Err(CifError { message: "empty symmetry operation component: $expr" })
+    }
+    let bs = clean_buf.view_of()
+    let len = bs.len()
+    let cx = 0.0
+    let cy = 0.0
+    let cz = 0.0
+    let trans = 0.0
+    let i = 0u64
+
+    while i < len {
+        let sign: f64 = 1.0
+        if bs[i] == 43u8 {
+            i = i + 1u64
+        } else if bs[i] == 45u8 {
+            sign = -1.0
+            i = i + 1u64
+        }
+        if i >= len {
+            break
+        }
+        let start = i
+        while i < len && bs[i] != 43u8 && bs[i] != 45u8 {
+            i = i + 1u64
+        }
+        if i == start {
+            continue
+        }
+        let term = bytes_slice_to_str(bs, start, i)
+        if term == "x" {
+            cx = cx + sign
+        } else if term == "y" {
+            cy = cy + sign
+        } else if term == "z" {
+            cz = cz + sign
+        } else {
+            let tlen = term.len()
+            let vpos = tlen
+            for j in 0..tlen {
+                let ch = term.byte(j)
+                if ch == 120u8 || ch == 121u8 || ch == 122u8 {
+                    vpos = j
+                    break
+                }
+            }
+            if vpos < tlen {
+                let var_ch = term.byte(vpos)
+                let end_scale = if vpos > 0u64 && term.byte(vpos - 1u64) == 42u8 { vpos - 1u64 } else { vpos }
+                let scale = if end_scale == 0u64 {
+                    1.0
+                } else {
+                    match parse_fraction_or_float(str_slice_bytes(term, 0u64, end_scale)) {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                }
+                if var_ch == 120u8 {
+                    cx = cx + sign * scale
+                } else if var_ch == 121u8 {
+                    cy = cy + sign * scale
+                } else {
+                    cz = cz + sign * scale
+                }
+            } else {
+                match parse_fraction_or_float(term) {
+                    .Ok(v) => trans = trans + sign * v
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+    }
+    .Ok((cx, cy, cz, trans))
+}
+
+priv fn parse_symop(xyz: str) -> Result<SymOp, CifError> {
+    let len = xyz.len()
+    let c0 = len
+    let c1 = len
+    let commas = 0u64
+    for i in 0..len {
+        if xyz.byte(i) == 44u8 {
+            if commas == 0u64 {
+                c0 = i
+            } else if commas == 1u64 {
+                c1 = i
+            }
+            commas = commas + 1u64
+        }
+    }
+    if commas != 2u64 {
+        return .Err(CifError { message: "invalid symmetry operation: $xyz" })
+    }
+    let p0 = match parse_sym_component(str_slice_bytes(xyz, 0u64, c0)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let p1 = match parse_sym_component(str_slice_bytes(xyz, c0 + 1u64, c1)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let p2 = match parse_sym_component(str_slice_bytes(xyz, c1 + 1u64, len)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(SymOp {
+        m00: p0.0, m01: p0.1, m02: p0.2, t0: p0.3,
+        m10: p1.0, m11: p1.1, m12: p1.2, t1: p1.3,
+        m20: p2.0, m21: p2.1, m22: p2.2, t2: p2.3,
+    })
+}
+
+priv fn periodic_close(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, tol: f64) -> bool {
+    let dx = std.f64.abs(ax - bx)
+    let wx = min_f64(dx, 1.0 - dx)
+    let dy = std.f64.abs(ay - by)
+    let wy = min_f64(dy, 1.0 - dy)
+    let dz = std.f64.abs(az - bz)
+    let wz = min_f64(dz, 1.0 - dz)
+    (wx * wx + wy * wy + wz * wz) < tol * tol
+}
+
+priv struct RawSite {
+    element: str
+    z: f64
+    fx: f64
+    fy: f64
+    fz: f64
+    occupancy: f64
+}
+
+priv fn find_tag(tags: std.Vec<str>, target: str) -> Option<u64> {
+    let tview = tags.view_of()
+    for i in 0..tview.len() {
+        if tview[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn starts_with_str(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_cif(name_fallback: str, text: str) -> Result<Crystal, CifError> {
+    let tokens = tokenize_cif(text)
+    if tokens.len() == 0u64 {
+        return .Err(CifError { message: "empty CIF document" })
+    }
+    let toks = tokens.view_of()
+
+    let data_name: Option<str> = .None
+    let name_common: Option<str> = .None
+    let name_mineral: Option<str> = .None
+    let formula_sum: Option<str> = .None
+
+    let cell_a: Option<f64> = .None
+    let cell_b: Option<f64> = .None
+    let cell_c: Option<f64> = .None
+    let cell_alpha: Option<f64> = .None
+    let cell_beta: Option<f64> = .None
+    let cell_gamma: Option<f64> = .None
+
+    let symops = std.Vec.new<SymOp>()
+    let raw_sites = std.Vec.new<RawSite>()
+
+    let i = 0u64
+    let n_tok = toks.len()
+    while i < n_tok {
+        let tok = toks[i]
+        let lower = to_lower_ascii(tok)
+
+        if starts_with_str(lower, "data_") {
+            if tok.len() > 5u64 {
+                let n = std.text.trim(str_slice_bytes(tok, 5u64, tok.len()))
+                if n.len() > 0u64 {
+                    data_name = .Some(n)
+                }
+            }
+            i = i + 1u64
+            continue
+        }
+
+        if lower == "loop_" {
+            i = i + 1u64
+            let tags = std.Vec.new<str>()
+            while i < n_tok && starts_with_str(toks[i], "_") {
+                tags.push(to_lower_ascii(toks[i]))
+                i = i + 1u64
+            }
+            let n_cols = tags.len()
+            if n_cols == 0u64 {
+                continue
+            }
+            let row_starts = std.Vec.new<u64>()
+            while i < n_tok {
+                let tl = to_lower_ascii(toks[i])
+                if tl == "loop_" || starts_with_str(tl, "_") || starts_with_str(tl, "data_") {
+                    break
+                }
+                if i + n_cols > n_tok {
+                    return .Err(CifError { message: "truncated loop row" })
+                }
+                row_starts.push(i)
+                i = i + n_cols
+            }
+
+            let xyz_col: Option<u64> = match find_tag(tags, "_space_group_symop_operation_xyz") {
+                .Some(c) => .Some(c)
+                .None => find_tag(tags, "_symmetry_equiv_pos_as_xyz")
+            }
+            match xyz_col {
+                .Some(col) => {
+                    for r in 0..row_starts.len() {
+                        let base = row_starts[r]
+                        match parse_symop(toks[base + col]) {
+                            .Ok(op) => symops.push(op)
+                            .Err(e) => return .Err(e)
+                        }
+                    }
+                }
+                .None => ()
+            }
+
+            let fx_col = find_tag(tags, "_atom_site_fract_x")
+            let fy_col = find_tag(tags, "_atom_site_fract_y")
+            let fz_col = find_tag(tags, "_atom_site_fract_z")
+            match (fx_col, fy_col, fz_col) {
+                (.Some(cx), .Some(cy), .Some(cz)) => {
+                    let sym_col = find_tag(tags, "_atom_site_type_symbol")
+                    let lbl_col = find_tag(tags, "_atom_site_label")
+                    let occ_col = find_tag(tags, "_atom_site_occupancy")
+                    for r in 0..row_starts.len() {
+                        let base = row_starts[r]
+                        let raw_el_opt: Option<str> = match sym_col {
+                            .Some(c) => {
+                                let v = toks[base + c]
+                                if v != "?" && v != "." { .Some(v.clone()) } else { .None }
+                            }
+                            .None => .None
+                        }
+                        let raw_el = match raw_el_opt {
+                            .Some(v) => v
+                            .None => match lbl_col {
+                                .Some(c) => toks[base + c].clone()
+                                .None => return .Err(CifError { message: "atom site loop lacks type_symbol/label column" })
+                            }
+                        }
+                        let z = match atomic_number(raw_el) {
+                            .Some(v) => v
+                            .None => return .Err(CifError { message: "unknown element symbol: $raw_el" })
+                        }
+                        let element = clean_element_symbol(raw_el)
+                        let fx = match parse_cif_number(toks[base + cx]) {
+                            .Ok(v) => v
+                            .Err(e) => return .Err(e)
+                        }
+                        let fy = match parse_cif_number(toks[base + cy]) {
+                            .Ok(v) => v
+                            .Err(e) => return .Err(e)
+                        }
+                        let fz = match parse_cif_number(toks[base + cz]) {
+                            .Ok(v) => v
+                            .Err(e) => return .Err(e)
+                        }
+                        let occ = match occ_col {
+                            .Some(c) => {
+                                let ov = toks[base + c]
+                                if ov != "?" && ov != "." {
+                                    match parse_cif_number(ov) {
+                                        .Ok(v) => v
+                                        .Err(e) => return .Err(e)
+                                    }
+                                } else {
+                                    1.0
+                                }
+                            }
+                            .None => 1.0
+                        }
+                        raw_sites.push(RawSite { element: element, z: z, fx: fx, fy: fy, fz: fz, occupancy: occ })
+                    }
+                }
+                _ => ()
+            }
+            continue
+        }
+
+        if starts_with_str(tok, "_") && i + 1u64 < n_tok {
+            let val = toks[i + 1u64]
+            if lower == "_cell_length_a" {
+                match parse_cif_number(val) { .Ok(v) => cell_a = .Some(v), .Err(e) => return .Err(e) }
+            } else if lower == "_cell_length_b" {
+                match parse_cif_number(val) { .Ok(v) => cell_b = .Some(v), .Err(e) => return .Err(e) }
+            } else if lower == "_cell_length_c" {
+                match parse_cif_number(val) { .Ok(v) => cell_c = .Some(v), .Err(e) => return .Err(e) }
+            } else if lower == "_cell_angle_alpha" {
+                match parse_cif_number(val) { .Ok(v) => cell_alpha = .Some(v), .Err(e) => return .Err(e) }
+            } else if lower == "_cell_angle_beta" {
+                match parse_cif_number(val) { .Ok(v) => cell_beta = .Some(v), .Err(e) => return .Err(e) }
+            } else if lower == "_cell_angle_gamma" {
+                match parse_cif_number(val) { .Ok(v) => cell_gamma = .Some(v), .Err(e) => return .Err(e) }
+            } else if lower == "_chemical_name_common" && val != "?" && val != "." {
+                name_common = .Some(val.clone())
+            } else if lower == "_chemical_name_mineral" && val != "?" && val != "." {
+                name_mineral = .Some(val.clone())
+            } else if lower == "_chemical_formula_sum" && val != "?" && val != "." {
+                formula_sum = .Some(val.clone())
+            }
+            i = i + 2u64
+            continue
+        }
+
+        i = i + 1u64
+    }
+
+    let a = match cell_a { .Some(v) => v, .None => return .Err(CifError { message: "missing _cell_length_a" }) }
+    let b = match cell_b { .Some(v) => v, .None => return .Err(CifError { message: "missing _cell_length_b" }) }
+    let c = match cell_c { .Some(v) => v, .None => return .Err(CifError { message: "missing _cell_length_c" }) }
+    let alpha_deg = match cell_alpha { .Some(v) => v, .None => return .Err(CifError { message: "missing _cell_angle_alpha" }) }
+    let beta_deg = match cell_beta { .Some(v) => v, .None => return .Err(CifError { message: "missing _cell_angle_beta" }) }
+    let gamma_deg = match cell_gamma { .Some(v) => v, .None => return .Err(CifError { message: "missing _cell_angle_gamma" }) }
+
+    if raw_sites.len() == 0u64 {
+        return .Err(CifError { message: "no _atom_site_fract_{x,y,z} sites found" })
+    }
+    if symops.len() == 0u64 {
+        symops.push(symop_identity())
+    }
+
+    let basis = std.Vec.new<AtomSite>()
+    for site in raw_sites {
+        for oi in 0..symops.len() {
+            let frac = symop_apply(symops[oi], site.fx, site.fy, site.fz)
+            let dup = for ex in basis {
+                if ex.element == site.element && periodic_close(ex.fx, ex.fy, ex.fz, frac.0, frac.1, frac.2, 1.0e-3) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                basis.push(AtomSite {
+                    element: site.element.clone(),
+                    z: site.z * site.occupancy,
+                    fx: frac.0,
+                    fy: frac.1,
+                    fz: frac.2,
+                })
+            }
+        }
+    }
+
+    let name = match name_common {
+        .Some(n) => n
+        .None => match name_mineral {
+            .Some(n) => n
+            .None => match formula_sum {
+                .Some(n) => n
+                .None => match data_name {
+                    .Some(n) => n
+                    .None => name_fallback.clone()
+                }
+            }
+        }
+    }
+
+    if !(std.f64.is_finite(a) && a > 0.0 && std.f64.is_finite(b) && b > 0.0 && std.f64.is_finite(c) && c > 0.0) {
+        return .Err(CifError { message: "unit cell lengths must be finite and positive" })
+    }
+    if !(std.f64.is_finite(alpha_deg) && alpha_deg > 0.0 && alpha_deg < 180.0
+        && std.f64.is_finite(beta_deg) && beta_deg > 0.0 && beta_deg < 180.0
+        && std.f64.is_finite(gamma_deg) && gamma_deg > 0.0 && gamma_deg < 180.0)
+    {
+        return .Err(CifError { message: "unit cell angles must be finite and within (0, 180)" })
+    }
+
+    let lattice = Lattice {
+        a: a, b: b, c: c,
+        alpha_deg: alpha_deg, beta_deg: beta_deg, gamma_deg: gamma_deg,
+    }
+    let vol = lattice.volume()
+    if !std.f64.is_finite(vol) || vol <= 1.0e-6 {
+        return .Err(CifError { message: "unit cell volume must be finite and positive" })
+    }
+
+    .Ok(Crystal { name: name, lattice: lattice, basis: basis })
+}
+
+pub fn load_cif_file(path: str) -> Result<Crystal, CifError> needs { std.sys.Fs } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    match text_opt {
+        .Some(text) => parse_cif("Custom Crystal", text)
+        .None => .Err(CifError { message: "failed to read CIF file: $path" })
+    }
+}

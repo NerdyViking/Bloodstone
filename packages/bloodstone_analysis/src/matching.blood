@@ -1,0 +1,166 @@
+namespace bloodstone_analysis
+
+@derive(Copy, Eq, std.Json)
+pub struct SpotMatch {
+    pub detected_index: u64
+    pub hkl: bloodstone_core.Hkl
+    pub projected_x_px: f64
+    pub projected_y_px: f64
+    pub detected_x_px: f64
+    pub detected_y_px: f64
+    pub residual_x_px: f64
+    pub residual_y_px: f64
+    pub distance_px: f64
+}
+
+// Kuhn-Munkres (Hungarian) minimum-cost assignment for an n x m matrix (n <= m).
+priv fn hungarian_assign(costs: [f64], n: u64, m: u64) -> std.Vec<u64> {
+    if n == 0u64 {
+        return std.Vec.new<u64>()
+    }
+    let u = std.Vec.with_capacity<f64>(n + 1u64)
+    for _ in 0..=n { u.push(0.0) }
+    let v = std.Vec.with_capacity<f64>(m + 1u64)
+    let p = std.Vec.with_capacity<u64>(m + 1u64)
+    let way = std.Vec.with_capacity<u64>(m + 1u64)
+    for _ in 0..=m {
+        v.push(0.0)
+        p.push(0u64)
+        way.push(0u64)
+    }
+
+    let minv = std.Vec.with_capacity<f64>(m + 1u64)
+    let used = std.Vec.with_capacity<bool>(m + 1u64)
+    for _ in 0..=m {
+        minv.push(1.0e300)
+        used.push(false)
+    }
+
+    for i in 1..=n {
+        p[0u64] = i
+        let j0 = 0u64
+        for j in 0..=m {
+            minv[j] = 1.0e300
+            used[j] = false
+        }
+
+        while true {
+            used[j0] = true
+            let i0 = p[j0]
+            let delta = 1.0e300
+            let j1 = 0u64
+            let row_off = (i0 - 1u64) * m
+
+            for j in 1..=m {
+                if !used[j] {
+                    let cur = costs[row_off + (j - 1u64)] - u[i0] - v[j]
+                    if cur < minv[j] {
+                        minv[j] = cur
+                        way[j] = j0
+                    }
+                    if minv[j] < delta {
+                        delta = minv[j]
+                        j1 = j
+                    }
+                }
+            }
+
+            for j in 0..=m {
+                if used[j] {
+                    u[p[j]] = u[p[j]] + delta
+                    v[j] = v[j] - delta
+                } else {
+                    minv[j] = minv[j] - delta
+                }
+            }
+
+            j0 = j1
+            if p[j0] == 0u64 {
+                break
+            }
+        }
+
+        while true {
+            let j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0u64 {
+                break
+            }
+        }
+    }
+
+    let assign = std.Vec.with_capacity<u64>(n)
+    for _ in 0..n { assign.push(0u64) }
+    for j in 1..=m {
+        if p[j] != 0u64 {
+            assign[p[j] - 1u64] = j - 1u64
+        }
+    }
+    assign
+}
+
+pub fn match_spots(
+    detected: [DetectedSpot],
+    projected: [bloodstone_core.ProjectedSpot],
+    max_distance_px: f64,
+) -> std.Vec<SpotMatch> {
+    let on_det = std.Vec.new<bloodstone_core.ProjectedSpot>()
+    for i in 0..projected.len() {
+        if projected[i].on_detector {
+            on_det.push(projected[i])
+        }
+    }
+    let n_det = detected.len()
+    let n_proj = on_det.len()
+    if n_det == 0u64 || n_proj == 0u64 {
+        return std.Vec.new<SpotMatch>()
+    }
+
+    let max_d2 = max_distance_px * max_distance_px
+    let far_cost = max_d2 * 4.0 + 1.0
+    let total_cols = n_proj + n_det
+
+    let costs = std.Vec.with_capacity<f64>(n_det * total_cols)
+    for i in 0..n_det {
+        let det = detected[i]
+        for j in 0..n_proj {
+            let proj = on_det[j]
+            let dx = det.x_px - proj.x_px
+            let dy = det.y_px - proj.y_px
+            let d2 = dx * dx + dy * dy
+            costs.push(if d2 <= max_d2 { d2 } else { far_cost })
+        }
+        for _dummy in 0..n_det {
+            costs.push(max_d2)
+        }
+    }
+
+    let assign = hungarian_assign(costs.view_of(), n_det, total_cols)
+    let matches = std.Vec.new<SpotMatch>()
+    for i in 0..n_det {
+        let col = assign[i]
+        if col >= n_proj {
+            continue
+        }
+        let det = detected[i]
+        let proj = on_det[col]
+        let rx = det.x_px - proj.x_px
+        let ry = det.y_px - proj.y_px
+        let dist = bloodstone_core.hypot_f64(rx, ry)
+        if dist <= max_distance_px {
+            matches.push(SpotMatch {
+                detected_index: i,
+                hkl: proj.hkl,
+                projected_x_px: proj.x_px,
+                projected_y_px: proj.y_px,
+                detected_x_px: det.x_px,
+                detected_y_px: det.y_px,
+                residual_x_px: rx,
+                residual_y_px: ry,
+                distance_px: dist,
+            })
+        }
+    }
+    matches
+}

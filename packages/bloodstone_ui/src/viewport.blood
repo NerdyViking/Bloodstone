@@ -1,0 +1,419 @@
+namespace bloodstone_ui
+
+@derive(Copy)
+pub struct ViewportTransform {
+    pub origin_x: f32
+    pub origin_y: f32
+    pub scale: f32
+    pub img_w: f32
+    pub img_h: f32
+}
+
+pub fn compute_viewport_transform(
+    box_w: f32,
+    box_h: f32,
+    det_w: u64,
+    det_h: u64,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+) -> ViewportTransform {
+    let dw = if det_w > 0u64 { det_w.to_f32() } else { 487.0f32 }
+    let dh = if det_h > 0u64 { det_h.to_f32() } else { 195.0f32 }
+    let sx = box_w / dw
+    let sy = box_h / dh
+    let base = if sx < sy { sx } else { sy }
+    let z = if zoom < 0.25f32 { 0.25f32 } else if zoom > 16.0f32 { 16.0f32 } else { zoom }
+    let scale = base * z
+    let img_w = dw * scale
+    let img_h = dh * scale
+    let origin_x = (box_w - img_w) * 0.5f32 + pan_x
+    let origin_y = (box_h - img_h) * 0.5f32 + pan_y
+    ViewportTransform {
+        origin_x: origin_x,
+        origin_y: origin_y,
+        scale: scale,
+        img_w: img_w,
+        img_h: img_h,
+    }
+}
+
+pub fn det_to_local(tf: ViewportTransform, px: f32, py: f32) -> (f32, f32) {
+    (tf.origin_x + px * tf.scale, tf.origin_y + py * tf.scale)
+}
+
+pub fn local_to_det(tf: ViewportTransform, lx: f32, ly: f32) -> (f32, f32) {
+    let inv = if tf.scale > 1.0e-5f32 { 1.0f32 / tf.scale } else { 1.0f32 }
+    ((lx - tf.origin_x) * inv, (ly - tf.origin_y) * inv)
+}
+
+pub fn push_segment(
+    mut tris: std.Vec<ui.engine.TriInst>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    width: f32,
+    ink: ui.Color,
+) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len < 1.0e-4f32 { return }
+    let hw = width * 0.5f32
+    let nx = -dy / len * hw
+    let ny = dx / len * hw
+    tris.push(ui.engine.tri_solid(x0 + nx, y0 + ny, x0 - nx, y0 - ny, x1 - nx, y1 - ny, ink, 1.0f32, 0u32, 0u32))
+    tris.push(ui.engine.tri_solid(x0 + nx, y0 + ny, x1 - nx, y1 - ny, x1 + nx, y1 + ny, ink, 1.0f32, 0u32, 0u32))
+}
+
+pub fn push_ring(
+    mut tris: std.Vec<ui.engine.TriInst>,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    stroke_w: f32,
+    segs: u64,
+    ink: ui.Color,
+) {
+    let n = if segs < 8u64 { 8u64 } else { segs }
+    let r_in = if radius - stroke_w * 0.5f32 > 0.5f32 { radius - stroke_w * 0.5f32 } else { 0.5f32 }
+    let r_out = radius + stroke_w * 0.5f32
+    let step = 6.2831853f32 / n.to_f32()
+    for i in 0..n {
+        let a0 = i.to_f32() * step
+        let a1 = (i + 1u64).to_f32() * step
+        let c0 = std.f32.cos(a0)
+        let s0 = std.f32.sin(a0)
+        let c1 = std.f32.cos(a1)
+        let s1 = std.f32.sin(a1)
+        let ix0 = cx + c0 * r_in
+        let iy0 = cy + s0 * r_in
+        let ox0 = cx + c0 * r_out
+        let oy0 = cy + s0 * r_out
+        let ix1 = cx + c1 * r_in
+        let iy1 = cy + s1 * r_in
+        let ox1 = cx + c1 * r_out
+        let oy1 = cy + s1 * r_out
+        tris.push(ui.engine.tri_solid(ix0, iy0, ox0, oy0, ox1, oy1, ink, 1.0f32, 0u32, 0u32))
+        tris.push(ui.engine.tri_solid(ix0, iy0, ox1, oy1, ix1, iy1, ink, 1.0f32, 0u32, 0u32))
+    }
+}
+
+pub fn push_rect_outline(
+    mut tris: std.Vec<ui.engine.TriInst>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    stroke_w: f32,
+    ink: ui.Color,
+) {
+    let hw = stroke_w * 0.5f32
+    push_segment(mut tris, x0 - hw, y0, x1 + hw, y0, stroke_w, ink)
+    push_segment(mut tris, x1, y0, x1, y1, stroke_w, ink)
+    push_segment(mut tris, x1 + hw, y1, x0 - hw, y1, stroke_w, ink)
+    push_segment(mut tris, x0, y1, x0, y0, stroke_w, ink)
+}
+
+pub fn push_crosshair(
+    mut tris: std.Vec<ui.engine.TriInst>,
+    cx: f32,
+    cy: f32,
+    arm: f32,
+    stroke_w: f32,
+    ink: ui.Color,
+) {
+    push_segment(mut tris, cx - arm, cy, cx + arm, cy, stroke_w, ink)
+    push_segment(mut tris, cx, cy - arm, cx, cy + arm, stroke_w, ink)
+}
+
+pub fn push_x_mark(
+    mut tris: std.Vec<ui.engine.TriInst>,
+    cx: f32,
+    cy: f32,
+    arm: f32,
+    stroke_w: f32,
+    ink: ui.Color,
+) {
+    push_segment(mut tris, cx - arm, cy - arm, cx + arm, cy + arm, stroke_w, ink)
+    push_segment(mut tris, cx - arm, cy + arm, cx + arm, cy - arm, stroke_w, ink)
+}
+
+pub fn push_arrow(
+    mut tris: std.Vec<ui.engine.TriInst>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    stroke_w: f32,
+    head_len: f32,
+    ink: ui.Color,
+) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len < 1.5f32 { return }
+    push_segment(mut tris, x0, y0, x1, y1, stroke_w, ink)
+    let ux = dx / len
+    let uy = dy / len
+    let hl = if head_len < len * 0.6f32 { head_len } else { len * 0.6f32 }
+    let hw = hl * 0.48f32
+    let bx = x1 - ux * hl
+    let by = y1 - uy * hl
+    tris.push(ui.engine.tri_solid(x1, y1, bx - uy * hw, by + ux * hw, bx + uy * hw, by - ux * hw, ink, 1.0f32, 0u32, 0u32))
+}
+
+// Exact 3D parametric Laue zone-axis conic arcs projected onto the detector plane.
+priv fn push_zone_conics(
+    mut tris: std.Vec<ui.engine.TriInst>,
+    s: AppState,
+    tf: ViewportTransform,
+    ink: ui.Color,
+) {
+    let projected = s.projected_spots.view_of()
+    let zones = [
+        bloodstone_core.Hkl.new(1i32, 0i32, 0i32),
+        bloodstone_core.Hkl.new(0i32, 1i32, 0i32),
+        bloodstone_core.Hkl.new(0i32, 0i32, 1i32),
+        bloodstone_core.Hkl.new(1i32, 1i32, 0i32),
+        bloodstone_core.Hkl.new(1i32, -1i32, 0i32),
+        bloodstone_core.Hkl.new(1i32, 0i32, 1i32),
+        bloodstone_core.Hkl.new(1i32, 0i32, -1i32),
+        bloodstone_core.Hkl.new(0i32, 1i32, 1i32),
+        bloodstone_core.Hkl.new(0i32, 1i32, -1i32),
+        bloodstone_core.Hkl.new(1i32, 1i32, 1i32),
+        bloodstone_core.Hkl.new(1i32, -1i32, 1i32),
+        bloodstone_core.Hkl.new(-1i32, 1i32, 1i32),
+        bloodstone_core.Hkl.new(1i32, 1i32, -1i32),
+    ]
+
+    let eff_det = s.detector.with_lever_arm(s.orientation.kinematics, s.orientation.stage_az_rad)
+    let a_mat = s.crystal.lattice.a_matrix()
+    let r_total = s.orientation.crystal_to_lab(s.crystal)
+    let axes = eff_det.axes_lab()
+    let det_center = eff_det.center_lab_mm()
+    let det_right = axes.0
+    let det_up = axes.1
+    let det_normal = axes.2
+    let beam_dir = bloodstone_core.Vec3.unit_z()
+    let dw = eff_det.width_px.to_f64()
+    let dh = eff_det.height_px.to_f64()
+
+    for zi in 0..zones.len() {
+        let z = zones[zi]
+        let hits = 0u64
+        for si in 0..projected.len() {
+            let sp = projected[si]
+            if !sp.on_detector || sp.rel_intensity < 0.04 { continue }
+            if z.h * sp.hkl.h + z.k * sp.hkl.k + z.l * sp.hkl.l == 0i32 {
+                hits = hits + 1u64
+            }
+        }
+        if hits < 3u64 { continue }
+
+        let z_cry = a_mat.mul_vec(bloodstone_core.Vec3.new(z.h.to_f64(), z.k.to_f64(), z.l.to_f64()))
+        let z_lab = r_total.mul_vec(z_cry).normalize()
+        let ref_v = if std.f64.abs(z_lab.z) < 0.9 { bloodstone_core.Vec3.unit_z() } else { bloodstone_core.Vec3.unit_x() }
+        let e1 = z_lab.cross(ref_v).normalize()
+        let e2 = z_lab.cross(e1).normalize()
+
+        let samples = 96u64
+        let has_prev = false
+        let prev_x = 0.0
+        let prev_y = 0.0
+
+        for k in 0..(samples + 1u64) {
+            let alpha = k.to_f64() * 3.141592653589793 / samples.to_f64()
+            let sc = std.f64.sin_cos(alpha)
+            let n_hat = e1.scale(sc.1).add(e2.scale(sc.0))
+            let dot = n_hat.dot(beam_dir)
+            let ray = beam_dir.sub(n_hat.scale(2.0 * dot))
+            let denom = ray.dot(det_normal)
+            let valid = false
+            let cur_x = 0.0
+            let cur_y = 0.0
+            if std.f64.abs(denom) > 1.0e-9 {
+                let t = det_center.dot(det_normal) / denom
+                if t > 0.0 {
+                    let hit = ray.scale(t)
+                    let rel = hit.sub(det_center)
+                    let px = eff_det.mm_to_px(rel.dot(det_right), rel.dot(det_up))
+                    if px.0 >= -2.0 && px.0 <= dw + 2.0 && px.1 >= -2.0 && px.1 <= dh + 2.0 {
+                        valid = true
+                        cur_x = px.0
+                        cur_y = px.1
+                    }
+                }
+            }
+            if valid && has_prev {
+                let dist = bloodstone_core.hypot_f64(cur_x - prev_x, cur_y - prev_y)
+                if dist < 60.0 {
+                    let p0 = det_to_local(tf, prev_x.to_f32(), prev_y.to_f32())
+                    let p1 = det_to_local(tf, cur_x.to_f32(), cur_y.to_f32())
+                    push_segment(mut tris, p0.0, p0.1, p1.0, p1.1, 1.05f32, ink)
+                }
+            }
+            has_prev = valid
+            prev_x = cur_x
+            prev_y = cur_y
+        }
+    }
+}
+
+pub fn build_viewport_tris(s: AppState, tf: ViewportTransform) -> std.Vec<ui.engine.TriInst> {
+    let tris = std.Vec.with_capacity<ui.engine.TriInst>(2048u64)
+
+    // 1. Zone-axis conic arcs (back layer)
+    if s.overlays.show_zones && s.projected_spots.len() > 0u64 {
+        push_zone_conics(
+            mut tris,
+            s,
+            tf,
+            col_violet(),
+        )
+    }
+
+    // 2. ROI rectangle & artefact exclusion boxes
+    if s.overlays.show_roi {
+        match s.analysis_mask.roi {
+            .Some(roi) => {
+                let p0 = det_to_local(tf, roi.x_min.to_f32(), roi.y_min.to_f32())
+                let p1 = det_to_local(tf, roi.x_max.to_f32(), roi.y_max.to_f32())
+                push_rect_outline(mut tris, p0.0, p0.1, p1.0, p1.1, 1.8f32, col_mint())
+            }
+            .None => ()
+        }
+        let exs = s.analysis_mask.exclusions.view_of()
+        for i in 0..exs.len() {
+            let ex = exs[i]
+            let p0 = det_to_local(tf, ex.x_min.to_f32(), ex.y_min.to_f32())
+            let p1 = det_to_local(tf, ex.x_max.to_f32(), ex.y_max.to_f32())
+            push_rect_outline(mut tris, p0.0, p0.1, p1.0, p1.1, 1.6f32, col_coral())
+            push_segment(mut tris, p0.0, p0.1, p1.0, p1.1, 1.0f32, ui.Color.srgb(252u8, 114u8, 114u8, 0.45f32))
+        }
+    }
+
+    // Live rubber-band box while dragging ROI / Mask tool
+    if s.drag_active {
+        let p0 = det_to_local(tf, s.drag_start_x, s.drag_start_y)
+        let p1 = det_to_local(tf, s.drag_cur_x, s.drag_cur_y)
+        let x0 = if p0.0 < p1.0 { p0.0 } else { p1.0 }
+        let x1 = if p0.0 > p1.0 { p0.0 } else { p1.0 }
+        let y0 = if p0.1 < p1.1 { p0.1 } else { p1.1 }
+        let y1 = if p0.1 > p1.1 { p0.1 } else { p1.1 }
+        let drag_ink = match s.tool {
+            .DrawMask => col_coral()
+            _ => col_mint()
+        }
+        push_rect_outline(mut tris, x0, y0, x1, y1, 2.0f32, drag_ink)
+    }
+
+    // 3. Projected crystal model rings
+    if s.overlays.show_model {
+        let ps = s.projected_spots.view_of()
+        for i in 0..ps.len() {
+            let sp = ps[i]
+            if !sp.on_detector || sp.rel_intensity < 0.03 { continue }
+            let pt = det_to_local(tf, sp.x_px.to_f32(), sp.y_px.to_f32())
+            let rad = 5.5f32 + sp.rel_intensity.to_f32() * 4.5f32
+            let stroke = if sp.rel_intensity > 0.6 { 1.8f32 } else { 1.25f32 }
+            let ink = ui.Color.srgb(246u8, 196u8, 102u8, 0.55f32 + 0.40f32 * sp.rel_intensity.to_f32())
+            push_ring(mut tris, pt.0, pt.1, rad, stroke, 16u64, ink)
+        }
+    }
+
+    // 4. Detected spots (cyan box; pruned spots rendered as dim coral X)
+    if s.overlays.show_detected {
+        let ds = s.detected_spots.view_of()
+        for i in 0..ds.len() {
+            let d = ds[i]
+            let pt = det_to_local(tf, d.x_px.to_f32(), d.y_px.to_f32())
+            let is_pruned = i < s.pruned_flags.len() && s.pruned_flags[i]
+            if is_pruned {
+                push_x_mark(mut tris, pt.0, pt.1, 4.5f32, 1.3f32, ui.Color.srgb(252u8, 114u8, 114u8, 0.7f32))
+            } else {
+                let b = 4.8f32
+                push_rect_outline(mut tris, pt.0 - b, pt.1 - b, pt.0 + b, pt.1 + b, 1.35f32, col_cyan())
+            }
+        }
+    }
+
+    // 5. 8x Residual quiver arrows (detected -> projected)
+    if s.overlays.show_quiver {
+        let ms = s.active_matches.view_of()
+        for i in 0..ms.len() {
+            let m = ms[i]
+            let p0 = det_to_local(tf, m.detected_x_px.to_f32(), m.detected_y_px.to_f32())
+            let tx = m.detected_x_px - m.residual_x_px * 8.0
+            let ty = m.detected_y_px - m.residual_y_px * 8.0
+            let p1 = det_to_local(tf, tx.to_f32(), ty.to_f32())
+            push_arrow(mut tris, p0.0, p0.1, p1.0, p1.1, 1.5f32, 5.5f32, col_coral())
+        }
+    }
+
+    // 6. Beam center crosshair
+    if s.overlays.show_beam {
+        let bc = det_to_local(tf, s.detector.beam_center_x_px.to_f32(), s.detector.beam_center_y_px.to_f32())
+        push_crosshair(mut tris, bc.0, bc.1, 10.0f32, 1.8f32, col_cyan())
+    }
+
+    // 7. Highlight ring around hovered HKL spot
+    if s.hover_valid {
+        match find_hovered_spot(s, s.hover_x.to_f64(), s.hover_y.to_f64()) {
+            .Some(hi) => {
+                let pt = det_to_local(tf, hi.x_px.to_f32(), hi.y_px.to_f32())
+                push_ring(mut tris, pt.0, pt.1, 13.0f32, 2.2f32, 20u64, ui.Color.srgb(255u8, 255u8, 255u8, 0.95f32))
+            }
+            .None => ()
+        }
+    }
+
+    tris
+}
+
+pub struct HoveredSpotInfo {
+    pub hkl: bloodstone_core.Hkl
+    pub x_px: f64
+    pub y_px: f64
+    pub energy_kev: f64
+    pub d_spacing: f64
+    pub two_theta_deg: f64
+    pub residual_px: Option<f64>
+}
+
+pub fn find_hovered_spot(s: AppState, det_x: f64, det_y: f64) -> Option<HoveredSpotInfo> {
+    let ps = s.projected_spots.view_of()
+    let best_d = 9.0
+    let best_idx = ps.len()
+    for i in 0..ps.len() {
+        let sp = ps[i]
+        if !sp.on_detector || sp.rel_intensity < 0.03 { continue }
+        let d = bloodstone_core.hypot_f64(sp.x_px - det_x, sp.y_px - det_y)
+        if d < best_d {
+            best_d = d
+            best_idx = i
+        }
+    }
+    if best_idx >= ps.len() {
+        return .None
+    }
+    let sp = ps[best_idx]
+    let res_opt: Option<f64> = .None
+    let ms = s.active_matches.view_of()
+    for i in 0..ms.len() {
+        if ms[i].hkl == sp.hkl {
+            res_opt = .Some(ms[i].distance_px)
+            break
+        }
+    }
+    .Some(HoveredSpotInfo {
+        hkl: sp.hkl,
+        x_px: sp.x_px,
+        y_px: sp.y_px,
+        energy_kev: sp.energy_kev,
+        d_spacing: sp.d_spacing_angstrom,
+        two_theta_deg: bloodstone_core.rad_to_deg(2.0 * sp.bragg_rad),
+        residual_px: res_opt,
+    })
+}

@@ -1,0 +1,141 @@
+namespace bloodstone_ui
+
+pub fn draw_plate_setup_screen(s: AppState, mut v: ui.View<AppMsg>) {
+    let root_st = v.style(ui.Style { bg: .Some(col_app_bg()), pad: ui.Insets.all(20.0f32) })
+    let panel_st = v.style(ui.Style {
+        bg: .Some(col_panel_bg())
+        border: .Some(col_border())
+        border_w: 1.0f32
+        radius: 10.0f32
+        pad: ui.Insets.all(16.0f32)
+    })
+    let title_st = v.style(ui.Style { color: .Some(col_text()), font: font_title() })
+    let muted_st = v.style(ui.Style { color: .Some(col_muted()), font: font_body() })
+    let mono_st = v.style(ui.Style { color: .Some(col_cyan()), font: font_mono() })
+    let btn_sec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0f32, disabled: false, fill: false }
+    let btn_pri = ui.kit.ButtonStyle { kind: .Primary, size: .Md, radius: 6.0f32, disabled: false, fill: false }
+    let btn_danger = ui.kit.ButtonStyle { kind: .Danger, size: .Sm, radius: 6.0f32, disabled: false, fill: false }
+
+    v.col("setup_root", ui.Box { w: .Fill, h: .Fill, gap: 16.0f32, style: root_st }) { mut v =>
+        // Header bar
+        v.row("setup_hdr", ui.Box { w: .Fill, gap: 12.0f32, align: .Center }) { mut v =>
+            v.text("hdr_title", "Bloodstone · Sample Plate Configuration", title_st)
+            ui.kit.badge(mut v, "hdr_b", "${s.plate.rows}x${s.plate.cols} Grid · ${fmt_fixed(s.plate.pitch_x_mm, 1u64)} mm pitch", .Accent, .Dark)
+            ui.kit.badge(mut v, "hdr_cnt", "${s.plate.loaded_count()} samples loaded", .Ok, .Dark)
+            v.spacer("hdr_sp", .Fill, .Hug)
+            ui.kit.button(mut v, "btn_demo", "Load Demo Plate", btn_sec, .Dark, .LoadDemoPlate)
+            ui.kit.button(mut v, "btn_custom", "Custom Single Mount", btn_sec, .Dark, .SwitchCustomSingle)
+            ui.kit.button(mut v, "btn_enter", "Save & Enter Studio ->", btn_pri, .Dark, .EnterStudio)
+        }
+
+        // Main 2-column setup body
+        v.row("setup_body", ui.Box { w: .Fill, h: .Fill, gap: 16.0f32 }) { mut v =>
+            // Left: interactive plate grid
+            v.col("grid_panel", ui.Box { w: .Fill, h: .Fill, gap: 12.0f32, style: panel_st }) { mut v =>
+                v.row("grid_ctrl", ui.Box { w: .Fill, gap: 8.0f32, align: .Center }) { mut v =>
+                    draw_section_label(mut v, "g_lbl", "Pinhole Plate Map (8 mm grid)")
+                    v.spacer("g_sp", .Fill, .Hug)
+                    ui.kit.button(mut v, "sz_2x3", "2x3", btn_sec, .Dark, .ResizePlate(2u64, 3u64))
+                    ui.kit.button(mut v, "sz_3x4", "3x4", btn_sec, .Dark, .ResizePlate(3u64, 4u64))
+                    ui.kit.button(mut v, "sz_4x6", "4x6", btn_sec, .Dark, .ResizePlate(4u64, 6u64))
+                }
+                v.text("g_hint", "Click a pinhole to configure its crystal, surface (h k l), or designate a zero-miscut Si(100) calibration reference (REF).", muted_st)
+
+                v.col("plate_rows", ui.Box { w: .Fill, h: .Fill, gap: 8.0f32 }) { mut v =>
+                    for r in 0..s.plate.rows {
+                        v.row_ix(r, ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                            for c in 0..s.plate.cols {
+                                let coord = bloodstone_automation.SlotCoord { row: r, col: c }
+                                let is_sel = coord == s.selected_coord
+                                let slot_idx = match s.plate.find_slot_index(coord) { .Some(i) => i, .None => 0u64 }
+                                let slot = s.plate.slots.view_of()[slot_idx]
+                                let has_xtal = match slot.crystal { .Some(_) => true, .None => false }
+                                let cell_bg = if is_sel {
+                                    col_elevated_bg()
+                                } else if has_xtal {
+                                    col_card_bg()
+                                } else {
+                                    col_viewport_bg()
+                                }
+                                let cell_bdr = if is_sel {
+                                    col_cyan()
+                                } else if slot.is_calibration_ref {
+                                    col_mint()
+                                } else if has_xtal {
+                                    col_border_hi()
+                                } else {
+                                    col_border()
+                                }
+                                let cell_st = v.style(ui.Style {
+                                    bg: .Some(cell_bg)
+                                    border: .Some(cell_bdr)
+                                    border_w: if is_sel { 2.0f32 } else { 1.0f32 }
+                                    radius: 8.0f32
+                                    pad: ui.Insets.all(10.0f32)
+                                })
+                                v.col_ix(c, ui.Box { w: .Fill, h: .Fixed { pt: 92.0f32 }, gap: 4.0f32, style: cell_st }) { mut v =>
+                                    v.row("top", ui.Box { w: .Fill, align: .Center, gap: 6.0f32 }) { mut v =>
+                                        v.text("cid", coord.id(), mono_st)
+                                        if slot.is_calibration_ref {
+                                            ui.kit.badge(mut v, "ref", "REF", .Ok, .Dark)
+                                        }
+                                    }
+                                    let sid = if slot.sample_id.len() > 0u64 { slot.sample_id.clone() } else { "Empty" }
+                                    v.text("sid", sid, title_st)
+                                    v.text("sub", slot.short_label(), muted_st)
+                                }
+                                v.on_click(.SelectSlot(r, c))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Right: Selected slot inspector
+            v.col("slot_inspector", ui.Box { w: .Fixed { pt: 360.0f32 }, h: .Fill, gap: 12.0f32, style: panel_st }) { mut v =>
+                let sel_id = s.selected_coord.id()
+                draw_section_label(mut v, "ins_h", "Selected Slot · $sel_id")
+                match s.plate.find_slot_index(s.selected_coord) {
+                    .Some(idx) => {
+                        let slot = s.plate.slots.view_of()[idx]
+                        let sid = if slot.sample_id.len() > 0u64 { slot.sample_id.clone() } else { "(Empty pinhole)" }
+                        v.text("cur_id", "Sample: $sid", title_st)
+                        v.text("cur_mat", "Crystal: ${slot.short_label()} · Status: ${slot.status.label()}", muted_st)
+                        ui.kit.divider_h(mut v, "d1", .Dark)
+
+                        draw_section_label(mut v, "p_lbl", "Quick Assign Crystal & Cut")
+                        v.row("p_r1", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+                            ui.kit.button(mut v, "b_d100", "Diamond (100)", btn_sec, .Dark, .AssignPresetToSelected("Diamond", 1i32, 0i32, 0i32))
+                            ui.kit.button(mut v, "b_d111", "Diamond (111)", btn_sec, .Dark, .AssignPresetToSelected("Diamond", 1i32, 1i32, 1i32))
+                        }
+                        v.row("p_r2", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+                            ui.kit.button(mut v, "b_d113", "Diamond (113)", btn_sec, .Dark, .AssignPresetToSelected("Diamond", 1i32, 1i32, 3i32))
+                            ui.kit.button(mut v, "b_d110", "Diamond (110)", btn_sec, .Dark, .AssignPresetToSelected("Diamond", 1i32, 1i32, 0i32))
+                        }
+                        v.row("p_r3", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+                            ui.kit.button(mut v, "b_si100", "Si (100) Ref", btn_sec, .Dark, .AssignPresetToSelected("Silicon", 1i32, 0i32, 0i32))
+                            ui.kit.button(mut v, "b_ge111", "Ge (111)", btn_sec, .Dark, .AssignPresetToSelected("Germanium", 1i32, 1i32, 1i32))
+                            ui.kit.button(mut v, "b_sap", "Al2O3 (001)", btn_sec, .Dark, .AssignPresetToSelected("Sapphire", 0i32, 0i32, 1i32))
+                        }
+                        ui.kit.divider_h(mut v, "d2", .Dark)
+                        v.row("ref_row", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                            let ref_lbl = if slot.is_calibration_ref { "Unmark REF Wafer" } else { "Mark as Si(100) REF" }
+                            ui.kit.button(mut v, "b_ref", ref_lbl, btn_sec, .Dark, .ToggleSelectedCalibRef)
+                            ui.kit.button(mut v, "b_clr", "Clear Slot", btn_danger, .Dark, .ClearSelectedSlot)
+                        }
+                    }
+                    .None => ()
+                }
+                v.spacer("ins_sp", .Hug, .Fill)
+                ui.kit.callout(
+                    mut v,
+                    "setup_tip",
+                    .Info,
+                    "Calibration Reference Workflow",
+                    "Designating one Si(100) wafer as REF lets Bloodstone auto-calibrate detector distance, pitch, and yaw before fitting every diamond on the plate.",
+                    .Dark,
+                )
+            }
+        }
+    }
+}

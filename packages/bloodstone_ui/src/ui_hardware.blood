@@ -1,0 +1,96 @@
+namespace bloodstone_ui
+
+pub fn draw_hardware_modal(s: AppState, mut v: ui.View<AppMsg>) {
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(col_backdrop())
+        overlay: true
+        blocks_input: true
+        pad: ui.Insets.all(40.0f32)
+    })
+    let modal_st = v.style(ui.Style {
+        bg: .Some(col_panel_bg())
+        border: .Some(col_border_hi())
+        border_w: 1.5f32
+        radius: 12.0f32
+        pad: ui.Insets.all(18.0f32)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_card_bg())
+        border: .Some(col_border())
+        border_w: 1.0f32
+        radius: 8.0f32
+        pad: ui.Insets.all(12.0f32)
+    })
+    let title_st = v.style(ui.Style { color: .Some(col_text()), font: font_title() })
+    let body_st = v.style(ui.Style { color: .Some(col_muted()), font: font_body() })
+    let mono_st = v.style(ui.Style { color: .Some(col_cyan()), font: font_mono() })
+    let btn_sec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0f32, disabled: false, fill: false }
+    let btn_pri = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0f32, disabled: false, fill: false }
+    let btn_danger = ui.kit.ButtonStyle { kind: .Danger, size: .Sm, radius: 6.0f32, disabled: false, fill: false }
+
+    v.col("hw_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("hw_modal", ui.Box { w: .Fixed { pt: 860.0f32 }, gap: 12.0f32, style: modal_st }) { mut v =>
+            v.row("hw_hdr", ui.Box { w: .Fill, align: .Center, gap: 10.0f32 }) { mut v =>
+                v.text("hw_t", "Beamline Hardware Configuration", title_st)
+                if s.live_mode {
+                    ui.kit.badge(mut v, "m_b", "LIVE PPPL RIG", .Warn, .Dark)
+                } else {
+                    ui.kit.badge(mut v, "m_b", "SIMULATED TWIN", .Ok, .Dark)
+                }
+                v.spacer("hw_sp", .Fill, .Hug)
+                ui.kit.button(mut v, "hw_sim", "Simulated Rig", if !s.live_mode { btn_pri } else { btn_sec }, .Dark, .SetRigMode(false))
+                ui.kit.button(mut v, "hw_live", "Live PPPL Rig", if s.live_mode { btn_pri } else { btn_sec }, .Dark, .SetRigMode(true))
+                ui.kit.button(mut v, "hw_close", "Close", btn_sec, .Dark, .ToggleHardwareModal)
+            }
+
+            v.row("hw_cols", ui.Box { w: .Fill, gap: 12.0f32 }) { mut v =>
+                // Pilatus 100K card
+                v.col("pilatus_card", ui.Box { w: .Fill, gap: 8.0f32, style: card_st }) { mut v =>
+                    draw_section_label(mut v, "p_h", "Dectris Pilatus 100K (camserver TCP + NFS)")
+                    v.text("p_ep", "Endpoint: ${s.rig_config.pilatus_host}:${s.rig_config.pilatus_port}", mono_st)
+                    v.text("p_nfs", "NFS Mount: ${s.rig_config.nfs_mount_dir}", mono_st)
+                    v.text("p_st", "Status: ${s.pilatus_status}", body_st)
+                    v.row("p_btns", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                        ui.kit.button(mut v, "p_ping", "Test camsetup", btn_pri, .Dark, .TestPilatusPing)
+                        ui.kit.button(mut v, "p_save", "Save rig_config.json", btn_sec, .Dark, .SaveRigConfig)
+                    }
+                }
+
+                // Zaber 5-Axis Chain card
+                v.col("zaber_card", ui.Box { w: .Fill, gap: 8.0f32, style: card_st }) { mut v =>
+                    draw_section_label(mut v, "z_h", "Zaber 5-Axis ASCII Chain (115200 8N1)")
+                    v.text("z_port", "USB Port: ${s.rig_config.zaber_port}", mono_st)
+                    v.text("z_sers", "Serials: X=#150844 · Y=#150968 · Az=#151049 · Tip=#148439 · Tilt=#150967", body_st)
+                    let x_en = s.rig_config.zaber_home_enabled.len() > 0u64 && s.rig_config.zaber_home_enabled[0u64]
+                    ui.kit.switch_compact(mut v, "x_guard", "Allow auto-homing X (#150844 switch)", x_en, .ToggleXHomeGuard, .Dark)
+                    v.row("z_btns", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+                        ui.kit.button(mut v, "z_scan", "Scan USB", btn_sec, .Dark, .RefreshSerialPorts)
+                        ui.kit.button(mut v, "z_zero_x", "Zero X Here", btn_pri, .Dark, .ZeroAxisHere(.X))
+                        ui.kit.button(mut v, "z_center", "Center", btn_sec, .Dark, .MoveToCenter)
+                        ui.kit.button(mut v, "z_stop", "STOP", btn_danger, .Dark, .StopAllMotion)
+                    }
+                }
+            }
+
+            if s.serial_ports.len() > 0u64 {
+                v.row("ports_row", ui.Box { w: .Fill, gap: 6.0f32, align: .Center }) { mut v =>
+                    v.text("ports_lbl", "Detected ports:", body_st)
+                    let pv = s.serial_ports.view_of()
+                    let max_p = if pv.len() < 4u64 { pv.len() } else { 4u64 }
+                    for i in 0..max_p {
+                        ui.kit.button(mut v, "port_$i", pv[i].clone(), btn_sec, .Dark, .SelectSerialPort(pv[i].clone()))
+                    }
+                }
+            }
+
+            ui.kit.callout(
+                mut v,
+                "hw_safety",
+                .Warn,
+                "PPPL X-Axis Limit Switch Safety",
+                "Linear stage X (#150844) has a faulty home switch. Auto-homing X is locked OFF by default; jog X manually to its physical mark and click 'Zero X Here' (sends `set pos 0`).",
+                .Dark,
+            )
+        }
+    }
+}

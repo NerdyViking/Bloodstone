@@ -1,0 +1,59 @@
+namespace bloodstone_ui
+
+pub fn draw_browser_drawer(s: AppState, mut v: ui.View<AppMsg>) {
+    let drawer_st = v.style(ui.Style {
+        bg: .Some(col_panel_bg())
+        border: .Some(col_border())
+        border_w: 1.0f32
+        radius: 8.0f32
+        pad: ui.Insets.all(10.0f32)
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(col_card_bg())
+        border: .Some(col_border())
+        border_w: 1.0f32
+        radius: 6.0f32
+        pad: ui.Insets { top: 5.0f32, right: 8.0f32, bottom: 5.0f32, left: 8.0f32, specified: true }
+    })
+    let mono_st = v.style(ui.Style { color: .Some(col_cyan()), font: font_mono() })
+    let body_st = v.style(ui.Style { color: .Some(col_text()), font: font_body() })
+    let muted_st = v.style(ui.Style { color: .Some(col_muted()), font: font_caption() })
+    let btn_sec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 5.0f32, disabled: false, fill: false }
+
+    v.col("browser_drawer", ui.Box { w: .Fill, h: .Fixed { pt: 175.0f32 }, gap: 8.0f32, style: drawer_st }) { mut v =>
+        v.row("br_hdr", ui.Box { w: .Fill, gap: 8.0f32, align: .Center }) { mut v =>
+            draw_section_label(mut v, "br_lbl", "Data Browser")
+            v.text("br_dir", s.workspace_dir, mono_st)
+            v.spacer("br_sp", .Fill, .Hug)
+            ui.kit.button(mut v, "br_up", "Up ..", btn_sec, .Dark, .NavigateWorkspaceUp)
+            ui.kit.button(mut v, "br_ref", "Refresh", btn_sec, .Dark, .RefreshWorkspace)
+            ui.kit.button(mut v, "br_sav", "Save TIF", btn_sec, .Dark, .SaveCurrentFrameTiff)
+            ui.kit.button(mut v, "br_csv", "Export CSV", btn_sec, .Dark, .ExportBatchCsv)
+            ui.kit.button(mut v, "br_hide", "Hide", btn_sec, .Dark, .ToggleBrowserDrawer)
+        }
+
+        v.scroll("br_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0f32 }) { mut v =>
+            let ev = s.workspace_entries.view_of()
+            if ev.len() == 0u64 {
+                v.text("br_empty", "No .h5 / .tif / .json / .cif files or scan folders in this directory.", muted_st)
+            } else {
+                for i in 0..ev.len() {
+                    let e = ev[i]
+                    let tone = match e.kind {
+                        .ScanDir { file_count: _, ext_label: _ } => ui.kit.BadgeTone.Ok
+                        .Hdf5 => ui.kit.BadgeTone.Accent
+                        .Tiff => ui.kit.BadgeTone.Accent
+                        .Cif => ui.kit.BadgeTone.Warn
+                        _ => ui.kit.BadgeTone.Neutral
+                    }
+                    v.row_ix(i, ui.Box { w: .Fill, gap: 8.0f32, align: .Center, style: row_st }) { mut v =>
+                        ui.kit.badge(mut v, "b", e.kind.badge_label(), tone, .Dark)
+                        v.text("n", e.name, body_st)
+                        v.spacer("r_sp", .Fill, .Hug)
+                        ui.kit.button(mut v, "open", "Open", btn_sec, .Dark, .OpenWorkspaceEntry(i))
+                    }
+                }
+            }
+        }
+    }
+}

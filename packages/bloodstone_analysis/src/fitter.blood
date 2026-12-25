@@ -1,0 +1,769 @@
+namespace bloodstone_analysis
+
+@derive(Copy, Eq, std.Json)
+pub struct FitMask {
+    pub distance_mm: bool
+    pub pitch_rad: bool
+    pub yaw_rad: bool
+    pub beam_center_x_px: bool
+    pub beam_center_y_px: bool
+    pub azimuth_rad: bool
+    pub miscut_x_rad: bool
+    pub miscut_y_rad: bool
+    pub az_lever_arm_mm: bool
+}
+
+pub fn FitMask.single_shot_calibrated() -> FitMask {
+    FitMask {
+        distance_mm: false, pitch_rad: false, yaw_rad: false,
+        beam_center_x_px: false, beam_center_y_px: false,
+        azimuth_rad: true, miscut_x_rad: true, miscut_y_rad: true,
+        az_lever_arm_mm: false,
+    }
+}
+
+pub fn FitMask.single_shot_with_distance() -> FitMask {
+    FitMask {
+        distance_mm: true, pitch_rad: false, yaw_rad: false,
+        beam_center_x_px: true, beam_center_y_px: true,
+        azimuth_rad: true, miscut_x_rad: true, miscut_y_rad: true,
+        az_lever_arm_mm: false,
+    }
+}
+
+pub fn FitMask.global_sweep_full() -> FitMask {
+    FitMask {
+        distance_mm: true, pitch_rad: true, yaw_rad: true,
+        beam_center_x_px: true, beam_center_y_px: true,
+        azimuth_rad: true, miscut_x_rad: true, miscut_y_rad: true,
+        az_lever_arm_mm: false,
+    }
+}
+
+pub fn FitMask.reference_wafer_calib(fit_lever_arm: bool) -> FitMask {
+    FitMask {
+        distance_mm: true, pitch_rad: true, yaw_rad: true,
+        beam_center_x_px: true, beam_center_y_px: true,
+        azimuth_rad: true, miscut_x_rad: false, miscut_y_rad: false,
+        az_lever_arm_mm: fit_lever_arm,
+    }
+}
+
+pub fn FitMask.sample_on_calibrated_rig(fit_lever_arm: bool) -> FitMask {
+    FitMask {
+        distance_mm: true, pitch_rad: false, yaw_rad: false,
+        beam_center_x_px: false, beam_center_y_px: false,
+        azimuth_rad: true, miscut_x_rad: true, miscut_y_rad: true,
+        az_lever_arm_mm: fit_lever_arm,
+    }
+}
+
+priv fn fit_mask_active_indices(mask: FitMask) -> std.Vec<u64> {
+    let out = std.Vec.with_capacity<u64>(9u64)
+    if mask.distance_mm { out.push(0u64) }
+    if mask.pitch_rad { out.push(1u64) }
+    if mask.yaw_rad { out.push(2u64) }
+    if mask.beam_center_x_px { out.push(3u64) }
+    if mask.beam_center_y_px { out.push(4u64) }
+    if mask.azimuth_rad { out.push(5u64) }
+    if mask.miscut_x_rad { out.push(6u64) }
+    if mask.miscut_y_rad { out.push(7u64) }
+    if mask.az_lever_arm_mm { out.push(8u64) }
+    out
+}
+
+pub struct SweepFrameInput {
+    pub detected: std.Vec<DetectedSpot>
+    pub stage_az_rad: f64
+    pub stage_tip_rad: f64
+    pub stage_tilt_rad: f64
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct FitParameterResult {
+    pub value: f64
+    pub sigma: f64
+}
+
+@derive(std.Json)
+pub struct GlobalFitResult {
+    pub detector: bloodstone_core.DetectorGeometry
+    pub orientation: bloodstone_core.SampleOrientation
+    pub distance_mm: FitParameterResult
+    pub pitch_deg: FitParameterResult
+    pub yaw_deg: FitParameterResult
+    pub beam_center_x_px: FitParameterResult
+    pub beam_center_y_px: FitParameterResult
+    pub azimuth_deg: FitParameterResult
+    pub miscut_x_deg: FitParameterResult
+    pub miscut_y_deg: FitParameterResult
+    pub miscut_deg: FitParameterResult
+    pub miscut_azimuth_deg: FitParameterResult
+    pub az_lever_arm_mm: FitParameterResult
+    pub rms_residual_px: f64
+    pub total_matches: u64
+    pub per_frame_matches: std.Vec<std.Vec<SpotMatch>>
+    pub converged: bool
+    pub iterations: u64
+}
+
+@derive(Copy, Eq)
+pub enum FitError {
+    NoFrames
+    InsufficientMatches { matched_residuals: u64, free_params: u64 }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum FitInitMode {
+    AutoSearch
+    FromInitialGuess
+}
+
+priv fn state_to_full_vec(det: bloodstone_core.DetectorGeometry, orient: bloodstone_core.SampleOrientation) -> std.Vec<f64> {
+    let sc = std.f64.sin_cos(orient.miscut_azimuth_rad)
+    let mx = orient.miscut_rad * sc.1
+    let my = orient.miscut_rad * sc.0
+    let out = std.Vec.with_capacity<f64>(9u64)
+    out.push(det.distance_mm)
+    out.push(det.pitch_rad)
+    out.push(det.yaw_rad)
+    out.push(det.beam_center_x_px)
+    out.push(det.beam_center_y_px)
+    out.push(orient.azimuth_rad)
+    out.push(mx)
+    out.push(my)
+    out.push(orient.kinematics.az_lever_arm_mm)
+    out
+}
+
+priv fn apply_full_vec(
+    base_det: bloodstone_core.DetectorGeometry,
+    base_orient: bloodstone_core.SampleOrientation,
+    v: [f64],
+) -> (bloodstone_core.DetectorGeometry, bloodstone_core.SampleOrientation) {
+    let det = bloodstone_core.DetectorGeometry {
+        distance_mm: v[0u64],
+        pitch_rad: v[1u64],
+        yaw_rad: v[2u64],
+        beam_center_x_px: v[3u64],
+        beam_center_y_px: v[4u64],
+        ..base_det
+    }
+    let mx = v[6u64]
+    let my = v[7u64]
+    let kin = bloodstone_core.StageKinematics { az_lever_arm_mm: v[8u64], ..base_orient.kinematics }
+    let orient = bloodstone_core.SampleOrientation {
+        azimuth_rad: v[5u64],
+        miscut_rad: bloodstone_core.hypot_f64(mx, my),
+        miscut_azimuth_rad: std.f64.atan2(my, mx),
+        kinematics: kin,
+        ..base_orient
+    }
+    (det, orient)
+}
+
+priv fn cholesky_2x2_whiten(cxx: f64, cxy: f64, cyy: f64, rx: f64, ry: f64) -> (f64, f64) {
+    let floor_var = 0.05 * 0.05
+    let c00 = bloodstone_core.max_f64(cxx + floor_var, 1.0e-6)
+    let c11 = bloodstone_core.max_f64(cyy + floor_var, 1.0e-6)
+    let l00 = std.f64.sqrt(c00)
+    let l10 = cxy / l00
+    let l11 = std.f64.sqrt(bloodstone_core.max_f64(c11 - l10 * l10, 1.0e-6))
+    let w0 = rx / l00
+    let w1 = (ry - l10 * w0) / l11
+    (w0, w1)
+}
+
+priv fn rem_euclid_f64(x: f64, m: f64) -> f64 {
+    x - m * std.f64.floor(x / m)
+}
+
+priv fn circular_diff_rad(a: f64, b: f64) -> f64 {
+    std.f64.abs(rem_euclid_f64(a - b + bloodstone_core.PI, bloodstone_core.TAU) - bloodstone_core.PI)
+}
+
+priv fn score_coarse_azimuth(
+    crystal: bloodstone_core.Crystal,
+    base_orient: bloodstone_core.SampleOrientation,
+    detector: bloodstone_core.DetectorGeometry,
+    proj_cfg: bloodstone_core.ProjectionConfig,
+    reflections: [bloodstone_core.AllowedReflection],
+    stage_az: f64,
+    stage_tip: f64,
+    stage_tilt: f64,
+    anchor_x: [f64],
+    anchor_y: [f64],
+    az_rad: f64,
+) -> f64 {
+    let coarse_r2 = 16.0 * 16.0
+    let inv_r2 = 1.0 / coarse_r2
+    let fo = bloodstone_core.SampleOrientation {
+        azimuth_rad: az_rad,
+        stage_az_rad: stage_az,
+        stage_tip_rad: stage_tip,
+        stage_tilt_rad: stage_tilt,
+        ..base_orient
+    }
+    let projector = bloodstone_core.FrameProjector.new(crystal, fo, detector)
+    let projected = bloodstone_core.project_reflections(reflections, projector, proj_cfg)
+
+    let score = 0.0
+    let used = 0u64
+    let n_anc = anchor_x.len()
+    for i in 0..projected.len() {
+        let p = projected[i]
+        if !p.on_detector || p.rel_intensity < 0.015 {
+            continue
+        }
+        used = used + 1u64
+        if used > 60u64 {
+            break
+        }
+        let best_d2 = coarse_r2
+        for j in 0..n_anc {
+            let dx = anchor_x[j] - p.x_px
+            let dy = anchor_y[j] - p.y_px
+            let d2 = dx * dx + dy * dy
+            if d2 < best_d2 {
+                best_d2 = d2
+            }
+        }
+        if best_d2 < coarse_r2 {
+            score = score + (1.0 - best_d2 * inv_r2)
+        }
+    }
+    score
+}
+
+pub fn estimate_initial_azimuth(
+    crystal: bloodstone_core.Crystal,
+    base_orientation: bloodstone_core.SampleOrientation,
+    detector: bloodstone_core.DetectorGeometry,
+    proj_cfg: bloodstone_core.ProjectionConfig,
+    frames: [SweepFrameInput],
+) -> f64 {
+    let anchor_idx = frames.len()
+    for i in 0..frames.len() {
+        if frames[i].detected.len() > 0u64 {
+            anchor_idx = i
+            break
+        }
+    }
+    if anchor_idx >= frames.len() {
+        return base_orientation.azimuth_rad
+    }
+    let reflections = bloodstone_core.enumerate_allowed_reflections(crystal, proj_cfg)
+    if reflections.len() == 0u64 {
+        return base_orientation.azimuth_rad
+    }
+
+    // Top 45 brightest detected spots in anchor frame
+    let sorted = frames[anchor_idx].detected.clone()
+    sorted.sort_by(|a: DetectedSpot, b: DetectedSpot| -> std.Ordering {
+        if a.integrated_counts > b.integrated_counts { .Less }
+        else if a.integrated_counts < b.integrated_counts { .Greater }
+        else { .Equal }
+    })
+    let keep = if sorted.len() < 45u64 { sorted.len() } else { 45u64 }
+    let anchor_x = std.Vec.with_capacity<f64>(keep)
+    let anchor_y = std.Vec.with_capacity<f64>(keep)
+    for i in 0..keep {
+        anchor_x.push(sorted[i].x_px)
+        anchor_y.push(sorted[i].y_px)
+    }
+
+    let anc_az = frames[anchor_idx].stage_az_rad
+    let anc_tip = frames[anchor_idx].stage_tip_rad
+    let anc_tilt = frames[anchor_idx].stage_tilt_rad
+
+    // Pass 1: 2-deg grid over full 360 deg
+    let grid = std.Vec.with_capacity<(f64, f64)>(180u64)
+    for i in 0..180 {
+        let az = bloodstone_core.deg_to_rad(i.to_f64() * 2.0)
+        let sc = score_coarse_azimuth(
+            crystal, base_orientation, detector, proj_cfg, reflections.view_of(),
+            anc_az, anc_tip, anc_tilt, anchor_x.view_of(), anchor_y.view_of(), az,
+        )
+        grid.push((az, sc))
+    }
+    grid.sort_by(|a: (f64, f64), b: (f64, f64)| -> std.Ordering {
+        if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal }
+    })
+
+    let min_sep = bloodstone_core.deg_to_rad(6.0)
+    let candidates = std.Vec.with_capacity<f64>(11u64)
+    for i in 0..grid.len() {
+        let az = grid[i].0
+        let ok = for j in 0..candidates.len() {
+            if circular_diff_rad(candidates[j], az) < min_sep {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            candidates.push(az)
+            if candidates.len() >= 10u64 {
+                break
+            }
+        }
+    }
+    let has_base = for j in 0..candidates.len() {
+        if circular_diff_rad(candidates[j], base_orientation.azimuth_rad) < bloodstone_core.deg_to_rad(1.0) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_base {
+        candidates.push(base_orientation.azimuth_rad)
+    }
+
+    // Pass 2: Local 0.5-deg refinement
+    let refined = std.Vec.with_capacity<f64>(candidates.len())
+    for ci in 0..candidates.len() {
+        let center = candidates[ci]
+        let best_az = center
+        let best_sc = -1.0e300
+        let step = -4i32
+        while step <= 4i32 {
+            let az = center + bloodstone_core.deg_to_rad(step.to_f64() * 0.5)
+            let sc = score_coarse_azimuth(
+                crystal, base_orientation, detector, proj_cfg, reflections.view_of(),
+                anc_az, anc_tip, anc_tilt, anchor_x.view_of(), anchor_y.view_of(), az,
+            )
+            if sc > best_sc {
+                best_sc = sc
+                best_az = az
+            }
+            step = step + 1i32
+        }
+        refined.push(best_az)
+    }
+
+    // Pass 3: Multi-frame exact Hungarian tie-break on up to first 4 frames
+    let eval_n = if frames.len() < 4u64 { frames.len() } else { 4u64 }
+    let scored_az = std.Vec.with_capacity<f64>(refined.len())
+    let scored_m = std.Vec.with_capacity<u64>(refined.len())
+    let scored_d = std.Vec.with_capacity<f64>(refined.len())
+    let best_matches = 0u64
+    let best_mean_dist = 1.0e300
+
+    for ri in 0..refined.len() {
+        let az = refined[ri]
+        let tot_m = 0u64
+        let tot_d = 0.0
+        for fi in 0..eval_n {
+            let fo = bloodstone_core.SampleOrientation {
+                azimuth_rad: az,
+                stage_az_rad: frames[fi].stage_az_rad,
+                stage_tip_rad: frames[fi].stage_tip_rad,
+                stage_tilt_rad: frames[fi].stage_tilt_rad,
+                ..base_orientation
+            }
+            let projector = bloodstone_core.FrameProjector.new(crystal, fo, detector)
+            let projected = bloodstone_core.project_reflections(reflections.view_of(), projector, proj_cfg)
+            let ms = match_spots(frames[fi].detected.view_of(), projected.view_of(), 16.0)
+            tot_m = tot_m + ms.len()
+            for mi in 0..ms.len() {
+                tot_d = tot_d + ms[mi].distance_px
+            }
+        }
+        let mean_d = if tot_m > 0u64 { tot_d / tot_m.to_f64() } else { 1.0e300 }
+        scored_az.push(az)
+        scored_m.push(tot_m)
+        scored_d.push(mean_d)
+        if tot_m > best_matches || (tot_m == best_matches && mean_d < best_mean_dist) {
+            best_matches = tot_m
+            best_mean_dist = mean_d
+        }
+    }
+
+    if best_matches == 0u64 {
+        return base_orientation.azimuth_rad
+    }
+    let slack_raw = best_matches / 20u64
+    let match_slack = if slack_raw > 1u64 { slack_raw } else { 1u64 }
+    let chosen = base_orientation.azimuth_rad
+    let best_circ = 1.0e300
+    for i in 0..scored_az.len() {
+        if scored_m[i] + match_slack >= best_matches && scored_d[i] <= best_mean_dist + 1.0 {
+            let cd = circular_diff_rad(scored_az[i], base_orientation.azimuth_rad)
+            if cd < best_circ {
+                best_circ = cd
+                chosen = scored_az[i]
+            }
+        }
+    }
+    rem_euclid_f64(chosen, bloodstone_core.TAU)
+}
+
+priv fn eval_dist_az_match(
+    crystal: bloodstone_core.Crystal,
+    base_orient: bloodstone_core.SampleOrientation,
+    initial_detector: bloodstone_core.DetectorGeometry,
+    proj_cfg: bloodstone_core.ProjectionConfig,
+    reflections: [bloodstone_core.AllowedReflection],
+    anchor: SweepFrameInput,
+    d_mm: f64,
+    az_rad: f64,
+) -> (u64, f64) {
+    let det = bloodstone_core.DetectorGeometry { distance_mm: d_mm, ..initial_detector }
+    let fo = bloodstone_core.SampleOrientation {
+        azimuth_rad: az_rad,
+        stage_az_rad: anchor.stage_az_rad,
+        stage_tip_rad: anchor.stage_tip_rad,
+        stage_tilt_rad: anchor.stage_tilt_rad,
+        ..base_orient
+    }
+    let projector = bloodstone_core.FrameProjector.new(crystal, fo, det)
+    let projected = bloodstone_core.project_reflections(reflections, projector, proj_cfg)
+    let ms = match_spots(anchor.detected.view_of(), projected.view_of(), 6.0)
+    if ms.len() == 0u64 {
+        return (0u64, 1.0e300)
+    }
+    let sum_d = 0.0
+    for i in 0..ms.len() {
+        sum_d = sum_d + ms[i].distance_px
+    }
+    (ms.len(), sum_d / ms.len().to_f64())
+}
+
+pub fn estimate_initial_distance_and_azimuth(
+    crystal: bloodstone_core.Crystal,
+    base_orientation: bloodstone_core.SampleOrientation,
+    initial_detector: bloodstone_core.DetectorGeometry,
+    proj_cfg: bloodstone_core.ProjectionConfig,
+    frames: [SweepFrameInput],
+    search_distance: bool,
+) -> (f64, f64) {
+    let anchor_idx = frames.len()
+    for i in 0..frames.len() {
+        if frames[i].detected.len() > 0u64 {
+            anchor_idx = i
+            break
+        }
+    }
+    if anchor_idx >= frames.len() {
+        return (initial_detector.distance_mm, base_orientation.azimuth_rad)
+    }
+    let reflections = bloodstone_core.enumerate_allowed_reflections(crystal, proj_cfg)
+
+    let init_az = estimate_initial_azimuth(crystal, base_orientation, initial_detector, proj_cfg, frames)
+    let init_eval = eval_dist_az_match(
+        crystal, base_orientation, initial_detector, proj_cfg,
+        reflections.view_of(), frames[anchor_idx], initial_detector.distance_mm, init_az,
+    )
+    let n_det = if frames[anchor_idx].detected.len() > 1u64 { frames[anchor_idx].detected.len() } else { 1u64 }
+    let frac = init_eval.0.to_f64() / n_det.to_f64()
+    if !search_distance || (frac >= 0.75 && init_eval.1 < 2.2 && init_eval.0 >= 10u64) {
+        return (initial_detector.distance_mm, init_az)
+    }
+
+    let best_m = init_eval.0
+    let best_rms = init_eval.1
+    let best_d = initial_detector.distance_mm
+    let best_az = init_az
+    let cands: [f64] = [8.0, 9.5, 11.0, 12.5, 14.5, 17.5, 22.0]
+    for ci in 0..cands.len() {
+        let cand_d = cands[ci]
+        let det = bloodstone_core.DetectorGeometry { distance_mm: cand_d, ..initial_detector }
+        let az = estimate_initial_azimuth(crystal, base_orientation, det, proj_cfg, frames)
+        let ev = eval_dist_az_match(
+            crystal, base_orientation, initial_detector, proj_cfg,
+            reflections.view_of(), frames[anchor_idx], cand_d, az,
+        )
+        if ev.0 > best_m || (ev.0 == best_m && ev.1 < best_rms) {
+            best_m = ev.0
+            best_rms = ev.1
+            best_d = cand_d
+            best_az = az
+        }
+    }
+    (best_d, best_az)
+}
+
+pub fn fit_sweep(
+    crystal: bloodstone_core.Crystal,
+    initial_orientation: bloodstone_core.SampleOrientation,
+    initial_detector: bloodstone_core.DetectorGeometry,
+    proj_cfg: bloodstone_core.ProjectionConfig,
+    frames: [SweepFrameInput],
+    mask: FitMask,
+) -> Result<GlobalFitResult, FitError> {
+    fit_sweep_with_init(crystal, initial_orientation, initial_detector, proj_cfg, frames, mask, .AutoSearch)
+}
+
+pub fn fit_sweep_with_init(
+    crystal: bloodstone_core.Crystal,
+    initial_orientation: bloodstone_core.SampleOrientation,
+    initial_detector: bloodstone_core.DetectorGeometry,
+    proj_cfg: bloodstone_core.ProjectionConfig,
+    frames: [SweepFrameInput],
+    mask: FitMask,
+    init_mode: FitInitMode,
+) -> Result<GlobalFitResult, FitError> {
+    if frames.len() == 0u64 {
+        return .Err(.NoFrames)
+    }
+
+    let active_indices = fit_mask_active_indices(mask)
+    let n_free = active_indices.len()
+    let half_bounds: [f64] = [
+        15.0,
+        bloodstone_core.deg_to_rad(15.0),
+        bloodstone_core.deg_to_rad(15.0),
+        15.0,
+        15.0,
+        bloodstone_core.deg_to_rad(25.0),
+        bloodstone_core.deg_to_rad(15.0),
+        bloodstone_core.deg_to_rad(15.0),
+        80.0,
+    ]
+
+    let reflections = bloodstone_core.enumerate_allowed_reflections(crystal, proj_cfg)
+    let cur_det = initial_detector
+    let cur_orient = initial_orientation
+    if init_mode == .AutoSearch && mask.azimuth_rad {
+        let init_da = estimate_initial_distance_and_azimuth(
+            crystal, initial_orientation, initial_detector, proj_cfg, frames, mask.distance_mm,
+        )
+        cur_det = bloodstone_core.DetectorGeometry { distance_mm: init_da.0, ..cur_det }
+        cur_orient = bloodstone_core.SampleOrientation { azimuth_rad: init_da.1, ..cur_orient }
+    }
+    let anchor_full = state_to_full_vec(cur_det, cur_orient)
+    let last_matches = std.Vec.new<std.Vec<SpotMatch>>()
+    let total_iters = 0u64
+    let last_converged = true
+    let final_cov_full = DenseMat.zeros(9u64, 9u64)
+
+    let stages: [f64] = match init_mode {
+        .AutoSearch => [18.0, 8.0, 4.0]
+        .FromInitialGuess => [12.0, 6.0, 3.0]
+    }
+
+    for stage_idx in 0..stages.len() {
+        let radius_px = stages[stage_idx]
+        let stage_matches = std.Vec.with_capacity<std.Vec<SpotMatch>>(frames.len())
+        let total_matches = 0u64
+
+        for fi in 0..frames.len() {
+            let fo = bloodstone_core.SampleOrientation {
+                stage_az_rad: frames[fi].stage_az_rad,
+                stage_tip_rad: frames[fi].stage_tip_rad,
+                stage_tilt_rad: frames[fi].stage_tilt_rad,
+                ..cur_orient
+            }
+            let projector = bloodstone_core.FrameProjector.new(crystal, fo, cur_det)
+            let projected = bloodstone_core.project_reflections(reflections.view_of(), projector, proj_cfg)
+            let m = match_spots(frames[fi].detected.view_of(), projected.view_of(), radius_px)
+            total_matches = total_matches + m.len()
+            stage_matches.push(m)
+        }
+
+        let n_residuals = total_matches * 2u64
+        if n_residuals < n_free || total_matches == 0u64 {
+            return .Err(.InsufficientMatches { matched_residuals: n_residuals, free_params: n_free })
+        }
+
+        let cached_d = std.Vec.with_capacity<std.Vec<f64>>(frames.len())
+        for fi in 0..frames.len() {
+            let ms = stage_matches[fi].view_of()
+            let ds = std.Vec.with_capacity<f64>(ms.len())
+            for mi in 0..ms.len() {
+                ds.push(crystal.d_spacing(ms[mi].hkl))
+            }
+            cached_d.push(ds)
+        }
+
+        let cur_full = state_to_full_vec(cur_det, cur_orient)
+        let x0 = std.Vec.with_capacity<f64>(n_free)
+        let lower = std.Vec.with_capacity<f64>(n_free)
+        let upper = std.Vec.with_capacity<f64>(n_free)
+        for k in 0..n_free {
+            let idx = active_indices[k]
+            x0.push(cur_full[idx])
+            let lo_raw = anchor_full[idx] - half_bounds[idx]
+            lower.push(if idx == 0u64 { bloodstone_core.max_f64(lo_raw, 0.5) } else { lo_raw })
+            upper.push(anchor_full[idx] + half_bounds[idx])
+        }
+
+        let lm = levenberg_marquardt(
+            x0.view_of(),
+            lower.view_of(),
+            upper.view_of(),
+            |x: [f64]| -> std.Vec<f64> {
+                let full = cur_full.clone()
+                for k in 0..n_free {
+                    full[active_indices[k]] = x[k]
+                }
+                let state = apply_full_vec(cur_det, cur_orient, full.view_of())
+                let det = state.0
+                let orient = state.1
+                let res = std.Vec.with_capacity<f64>(n_residuals)
+
+                for fi in 0..frames.len() {
+                    let fo = bloodstone_core.SampleOrientation {
+                        stage_az_rad: frames[fi].stage_az_rad,
+                        stage_tip_rad: frames[fi].stage_tip_rad,
+                        stage_tilt_rad: frames[fi].stage_tilt_rad,
+                        ..orient
+                    }
+                    let projector = bloodstone_core.FrameProjector.new(crystal, fo, det)
+                    let ms = stage_matches[fi].view_of()
+                    let ds = cached_d[fi].view_of()
+                    let dets = frames[fi].detected.view_of()
+                    for mi in 0..ms.len() {
+                        let m = ms[mi]
+                        match projector.project_hkl(m.hkl, .Some(ds[mi])) {
+                            .Some(proj) => {
+                                let det_spot = dets[m.detected_index]
+                                let rx = det_spot.x_px - proj.x_px
+                                let ry = det_spot.y_px - proj.y_px
+                                let wh = cholesky_2x2_whiten(det_spot.cov_xx, det_spot.cov_xy, det_spot.cov_yy, rx, ry)
+                                res.push(wh.0)
+                                res.push(wh.1)
+                            }
+                            .None => {
+                                res.push(100.0)
+                                res.push(100.0)
+                            }
+                        }
+                    }
+                }
+                res
+            },
+            LmConfig.default(),
+        )
+
+        let next_full = cur_full.clone()
+        for k in 0..n_free {
+            next_full[active_indices[k]] = lm.x[k]
+        }
+        let next_state = apply_full_vec(cur_det, cur_orient, next_full.view_of())
+        cur_det = next_state.0
+        cur_orient = next_state.1
+        total_iters = total_iters + lm.iterations
+        last_converged = lm.converged
+
+        if stage_idx + 1u64 == stages.len() {
+            final_cov_full = DenseMat.zeros(9u64, 9u64)
+            for ki in 0..n_free {
+                let ii = active_indices[ki]
+                for kj in 0..n_free {
+                    let jj = active_indices[kj]
+                    final_cov_full.set(ii, jj, lm.covariance.get(ki, kj))
+                }
+            }
+            last_matches = std.Vec.with_capacity<std.Vec<SpotMatch>>(frames.len())
+            for fi in 0..frames.len() {
+                let fo = bloodstone_core.SampleOrientation {
+                    stage_az_rad: frames[fi].stage_az_rad,
+                    stage_tip_rad: frames[fi].stage_tip_rad,
+                    stage_tilt_rad: frames[fi].stage_tilt_rad,
+                    ..cur_orient
+                }
+                let projector = bloodstone_core.FrameProjector.new(crystal, fo, cur_det)
+                let ms = stage_matches[fi].view_of()
+                let ds = cached_d[fi].view_of()
+                let refreshed = std.Vec.with_capacity<SpotMatch>(ms.len())
+                for mi in 0..ms.len() {
+                    let m = ms[mi]
+                    match projector.project_hkl(m.hkl, .Some(ds[mi])) {
+                        .Some(proj) => {
+                            let rx = m.detected_x_px - proj.x_px
+                            let ry = m.detected_y_px - proj.y_px
+                            refreshed.push(SpotMatch {
+                                detected_index: m.detected_index,
+                                hkl: m.hkl,
+                                projected_x_px: proj.x_px,
+                                projected_y_px: proj.y_px,
+                                detected_x_px: m.detected_x_px,
+                                detected_y_px: m.detected_y_px,
+                                residual_x_px: rx,
+                                residual_y_px: ry,
+                                distance_px: bloodstone_core.hypot_f64(rx, ry),
+                            })
+                        }
+                        .None => ()
+                    }
+                }
+                last_matches.push(refreshed)
+            }
+        }
+    }
+
+    let final_full = state_to_full_vec(cur_det, cur_orient)
+    let s0 = std.f64.sqrt(bloodstone_core.max_f64(final_cov_full.get(0u64, 0u64), 0.0))
+    let s1 = std.f64.sqrt(bloodstone_core.max_f64(final_cov_full.get(1u64, 1u64), 0.0))
+    let s2 = std.f64.sqrt(bloodstone_core.max_f64(final_cov_full.get(2u64, 2u64), 0.0))
+    let s3 = std.f64.sqrt(bloodstone_core.max_f64(final_cov_full.get(3u64, 3u64), 0.0))
+    let s4 = std.f64.sqrt(bloodstone_core.max_f64(final_cov_full.get(4u64, 4u64), 0.0))
+    let s5 = std.f64.sqrt(bloodstone_core.max_f64(final_cov_full.get(5u64, 5u64), 0.0))
+    let s6 = std.f64.sqrt(bloodstone_core.max_f64(final_cov_full.get(6u64, 6u64), 0.0))
+    let s7 = std.f64.sqrt(bloodstone_core.max_f64(final_cov_full.get(7u64, 7u64), 0.0))
+    let s8 = std.f64.sqrt(bloodstone_core.max_f64(final_cov_full.get(8u64, 8u64), 0.0))
+
+    let mx = final_full[6u64]
+    let my = final_full[7u64]
+    let m_rad = bloodstone_core.hypot_f64(mx, my)
+    let m_az_rad = std.f64.atan2(my, mx)
+    let cxx = bloodstone_core.max_f64(final_cov_full.get(6u64, 6u64), 0.0)
+    let cyy = bloodstone_core.max_f64(final_cov_full.get(7u64, 7u64), 0.0)
+    let cxy = 0.5 * (final_cov_full.get(6u64, 7u64) + final_cov_full.get(7u64, 6u64))
+
+    let miscut_sigma_deg = if m_rad > 1.0e-9 {
+        let r2 = m_rad * m_rad
+        let var_r = (mx * mx * cxx + 2.0 * mx * my * cxy + my * my * cyy) / r2
+        bloodstone_core.rad_to_deg(std.f64.sqrt(bloodstone_core.max_f64(var_r, 0.0)))
+    } else {
+        bloodstone_core.rad_to_deg(std.f64.sqrt(bloodstone_core.max_f64((cxx + cyy) * 0.5, 0.0)))
+    }
+    let miscut_az_sigma_deg = if m_rad > 1.0e-9 {
+        let r2 = m_rad * m_rad
+        let var_az = (my * my * cxx - 2.0 * mx * my * cxy + mx * mx * cyy) / (r2 * r2)
+        bloodstone_core.rad_to_deg(std.f64.sqrt(bloodstone_core.max_f64(var_az, 0.0)))
+    } else {
+        180.0
+    }
+
+    let sum_sq = 0.0
+    let total_m = 0u64
+    for fi in 0..last_matches.len() {
+        let ms = last_matches[fi].view_of()
+        for mi in 0..ms.len() {
+            let m = ms[mi]
+            sum_sq = sum_sq + m.residual_x_px * m.residual_x_px + m.residual_y_px * m.residual_y_px
+            total_m = total_m + 1u64
+        }
+    }
+    let rms_residual_px = if total_m > 0u64 {
+        std.f64.sqrt(sum_sq / total_m.to_f64())
+    } else {
+        0.0
+    }
+
+    .Ok(GlobalFitResult {
+        detector: cur_det,
+        orientation: cur_orient,
+        distance_mm: FitParameterResult { value: cur_det.distance_mm, sigma: s0 },
+        pitch_deg: FitParameterResult { value: bloodstone_core.rad_to_deg(cur_det.pitch_rad), sigma: bloodstone_core.rad_to_deg(s1) },
+        yaw_deg: FitParameterResult { value: bloodstone_core.rad_to_deg(cur_det.yaw_rad), sigma: bloodstone_core.rad_to_deg(s2) },
+        beam_center_x_px: FitParameterResult { value: cur_det.beam_center_x_px, sigma: s3 },
+        beam_center_y_px: FitParameterResult { value: cur_det.beam_center_y_px, sigma: s4 },
+        azimuth_deg: FitParameterResult { value: bloodstone_core.rad_to_deg(cur_orient.azimuth_rad), sigma: bloodstone_core.rad_to_deg(s5) },
+        miscut_x_deg: FitParameterResult { value: bloodstone_core.rad_to_deg(mx), sigma: bloodstone_core.rad_to_deg(s6) },
+        miscut_y_deg: FitParameterResult { value: bloodstone_core.rad_to_deg(my), sigma: bloodstone_core.rad_to_deg(s7) },
+        miscut_deg: FitParameterResult { value: bloodstone_core.rad_to_deg(m_rad), sigma: miscut_sigma_deg },
+        miscut_azimuth_deg: FitParameterResult {
+            value: rem_euclid_f64(bloodstone_core.rad_to_deg(m_az_rad), 360.0),
+            sigma: miscut_az_sigma_deg,
+        },
+        az_lever_arm_mm: FitParameterResult { value: cur_orient.kinematics.az_lever_arm_mm, sigma: s8 },
+        rms_residual_px: rms_residual_px,
+        total_matches: total_m,
+        per_frame_matches: last_matches,
+        converged: last_converged,
+        iterations: total_iters,
+    })
+}

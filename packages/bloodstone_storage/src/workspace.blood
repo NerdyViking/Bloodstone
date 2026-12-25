@@ -1,0 +1,191 @@
+namespace bloodstone_storage
+
+@derive(Eq)
+pub enum WorkspaceEntryKind {
+    ScanDir { file_count: u64, ext_label: str }
+    Folder
+    Tiff
+    Hdf5
+    PlateJson
+    Cif
+}
+
+pub fn WorkspaceEntryKind.badge_label(k: WorkspaceEntryKind) -> str {
+    match k {
+        .ScanDir { file_count, ext_label } => "SCAN · ${file_count}x $ext_label"
+        .Folder => "FOLDER"
+        .Tiff => "TIF"
+        .Hdf5 => "H5"
+        .PlateJson => "PLATE"
+        .Cif => "CIF"
+    }
+}
+
+priv fn kind_sort_rank(k: WorkspaceEntryKind) -> u8 {
+    match k {
+        .ScanDir { file_count: _, ext_label: _ } => 0u8
+        .Folder => 1u8
+        .Hdf5 => 2u8
+        .Tiff => 3u8
+        .PlateJson => 4u8
+        .Cif => 5u8
+    }
+}
+
+@derive(Eq)
+pub struct WorkspaceEntry {
+    pub name: str
+    pub path: str
+    pub kind: WorkspaceEntryKind
+}
+
+priv fn validate_entry_name(raw: str) -> Result<str, StorageError> {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 {
+        return .Err(StorageError.new("name cannot be empty"))
+    }
+    if trimmed == "." || trimmed == ".." {
+        return .Err(StorageError.new("invalid entry name: $trimmed"))
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 47u8 || b == 92u8 {
+            return .Err(StorageError.new("invalid entry name: $trimmed"))
+        }
+    }
+    .Ok(trimmed)
+}
+
+priv fn classify_subdir(path: str) -> WorkspaceEntryKind needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(path) {
+        .Ok(es) => es
+        .Err(_) => return .Folder
+    }
+    let h5_count = 0u64
+    let tif_count = 0u64
+    for e in entries {
+        let p = join_path(path, e.name)
+        let is_file = match try std.sys.Fs.stat(p) {
+            .Ok(st) => st.kind == .File
+            .Err(_) => false
+        }
+        if !is_file { continue }
+        let ext = file_ext_lower(e.name)
+        if ext == "h5" || ext == "hdf5" { h5_count = h5_count + 1u64 }
+        else if ext == "tif" || ext == "tiff" { tif_count = tif_count + 1u64 }
+    }
+    if h5_count > 0u64 {
+        .ScanDir { file_count: h5_count, ext_label: "h5" }
+    } else if tif_count > 0u64 {
+        .ScanDir { file_count: tif_count, ext_label: "tif" }
+    } else {
+        .Folder
+    }
+}
+
+pub fn scan_workspace_dir(dir: str) -> Result<std.Vec<WorkspaceEntry>, StorageError> needs { std.sys.Fs } {
+    let items = match try std.sys.Fs.list(dir) {
+        .Ok(es) => es
+        .Err(_) => return .Err(StorageError.new("failed to read directory: $dir"))
+    }
+    let entries = std.Vec.new<WorkspaceEntry>()
+    for item in items {
+        let name = item.name.clone()
+        if name.len() == 0u64 || name.byte(0u64) == 46u8 || name == "_trash" {
+            continue
+        }
+        let path = join_path(dir, name)
+        let is_dir = match try std.sys.Fs.stat(path) {
+            .Ok(st) => st.kind == .Dir
+            .Err(_) => false
+        }
+        if is_dir {
+            let kind = classify_subdir(path)
+            entries.push(WorkspaceEntry { name: name, path: path, kind: kind })
+        } else {
+            let ext = file_ext_lower(name)
+            if ext == "tif" || ext == "tiff" {
+                entries.push(WorkspaceEntry { name: name, path: path, kind: .Tiff })
+            } else if ext == "h5" || ext == "hdf5" {
+                entries.push(WorkspaceEntry { name: name, path: path, kind: .Hdf5 })
+            } else if ext == "json" {
+                entries.push(WorkspaceEntry { name: name, path: path, kind: .PlateJson })
+            } else if ext == "cif" {
+                entries.push(WorkspaceEntry { name: name, path: path, kind: .Cif })
+            }
+        }
+    }
+    entries.sort_by(|a: WorkspaceEntry, b: WorkspaceEntry| -> std.Ordering {
+        let ra = kind_sort_rank(a.kind)
+        let rb = kind_sort_rank(b.kind)
+        if ra < rb { .Less } else if ra > rb { .Greater } else { .Equal }
+    })
+    .Ok(entries)
+}
+
+pub fn create_workspace_folder(parent: str, name: str) -> Result<str, StorageError> needs { std.sys.Fs } {
+    let clean = match validate_entry_name(name) { .Ok(c) => c, .Err(e) => return .Err(e) }
+    let target = join_path(parent, clean)
+    let ex = match try std.sys.Fs.exists(target) { .Ok(b) => b, .Err(_) => false }
+    if ex {
+        return .Err(StorageError.new("\"$clean\" already exists"))
+    }
+    let mk_opt: Option<()> = try std.sys.Fs.make_dir_all(target)
+    match mk_opt {
+        .Some(_) => .Ok(target)
+        .None => .Err(StorageError.new("failed to create folder: $target"))
+    }
+}
+
+priv fn parent_dir(path: str) -> Option<str> {
+    let len = path.len()
+    let last_sep = len
+    for i in 0..len {
+        if path.byte(i) == 47u8 { last_sep = i }
+    }
+    if last_sep == len {
+        .None
+    } else if last_sep == 0u64 {
+        .Some("/")
+    } else {
+        .Some(stor_slice(path, 0u64, last_sep))
+    }
+}
+
+pub fn rename_workspace_entry(path: str, new_name: str) -> Result<str, StorageError> needs { std.sys.Fs } {
+    let clean = match validate_entry_name(new_name) { .Ok(c) => c, .Err(e) => return .Err(e) }
+    let parent = match parent_dir(path) {
+        .Some(p) => p
+        .None => return .Err(StorageError.new("entry has no parent directory"))
+    }
+    let target = join_path(parent, clean)
+    if target == path {
+        return .Ok(target)
+    }
+    let ex = match try std.sys.Fs.exists(target) { .Ok(b) => b, .Err(_) => false }
+    if ex {
+        return .Err(StorageError.new("\"$clean\" already exists"))
+    }
+    let rn_opt: Option<()> = try std.sys.Fs.rename(path, target)
+    match rn_opt {
+        .Some(_) => .Ok(target)
+        .None => .Err(StorageError.new("failed to rename to \"$clean\""))
+    }
+}
+
+pub fn archive_to_workspace_trash(workspace_root: str, path: str) -> Result<str, StorageError> needs { std.sys.Fs } {
+    let trash_dir = join_path(workspace_root, "_trash")
+    let _ = try std.sys.Fs.make_dir_all(trash_dir)
+    let name = file_basename(path)
+    let dest = join_path(trash_dir, name)
+    let suffix = 1u64
+    while match try std.sys.Fs.exists(dest) { .Ok(b) => b, .Err(_) => false } {
+        dest = join_path(trash_dir, "${name}_${suffix}")
+        suffix = suffix + 1u64
+    }
+    let rn_opt: Option<()> = try std.sys.Fs.rename(path, dest)
+    match rn_opt {
+        .Some(_) => .Ok(dest)
+        .None => .Err(StorageError.new("failed to archive to _trash"))
+    }
+}

@@ -1,0 +1,124 @@
+namespace bloodstone_analysis
+
+// Half-open pixel-coordinate Region of Interest [x_min, x_max) x [y_min, y_max).
+@derive(Copy, Eq, std.Json)
+pub struct ImageRoi {
+    pub x_min: u32
+    pub y_min: u32
+    pub x_max: u32
+    pub y_max: u32
+}
+
+pub fn ImageRoi.full(width: u32, height: u32) -> ImageRoi {
+    ImageRoi { x_min: 0u32, y_min: 0u32, x_max: width, y_max: height }
+}
+
+priv fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn clamp_f32_to_u32(v: f32, lo: u32, hi: u32) -> u32 {
+    let lof = lo.to_f32()
+    let hif = hi.to_f32()
+    if v <= lof {
+        lo
+    } else if v >= hif {
+        hi
+    } else {
+        v.to_u64().to_u32()
+    }
+}
+
+pub fn ImageRoi.from_corners(x0: f32, y0: f32, x1: f32, y1: f32, width: u32, height: u32) -> ImageRoi {
+    let max_x = if width > 1u32 { width } else { 1u32 }
+    let max_y = if height > 1u32 { height } else { 1u32 }
+    let x_lo_f = if x0 < x1 { x0 } else { x1 }
+    let x_hi_f = if x0 > x1 { x0 } else { x1 }
+    let y_lo_f = if y0 < y1 { y0 } else { y1 }
+    let y_hi_f = if y0 > y1 { y0 } else { y1 }
+    let lo_x = clamp_f32_to_u32(std.f32.floor(x_lo_f), 0u32, max_x - 1u32)
+    let hi_x = clamp_f32_to_u32(std.f32.ceil(x_hi_f), lo_x + 1u32, max_x)
+    let lo_y = clamp_f32_to_u32(std.f32.floor(y_lo_f), 0u32, max_y - 1u32)
+    let hi_y = clamp_f32_to_u32(std.f32.ceil(y_hi_f), lo_y + 1u32, max_y)
+    ImageRoi { x_min: lo_x, y_min: lo_y, x_max: hi_x, y_max: hi_y }
+}
+
+pub fn ImageRoi.clamped(r: ImageRoi, width: u32, height: u32) -> ImageRoi {
+    let w = if width > 1u32 { width } else { 1u32 }
+    let h = if height > 1u32 { height } else { 1u32 }
+    let x_min = if r.x_min < w - 1u32 { r.x_min } else { w - 1u32 }
+    let y_min = if r.y_min < h - 1u32 { r.y_min } else { h - 1u32 }
+    let x_max = clamp_u32(r.x_max, x_min + 1u32, w)
+    let y_max = clamp_u32(r.y_max, y_min + 1u32, h)
+    ImageRoi { x_min: x_min, y_min: y_min, x_max: x_max, y_max: y_max }
+}
+
+pub fn ImageRoi.contains(r: ImageRoi, x: u32, y: u32) -> bool {
+    x >= r.x_min && x < r.x_max && y >= r.y_min && y < r.y_max
+}
+
+pub fn ImageRoi.is_full(r: ImageRoi, width: u32, height: u32) -> bool {
+    r.x_min == 0u32 && r.y_min == 0u32 && r.x_max >= width && r.y_max >= height
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct ExclusionRect {
+    pub x_min: u32
+    pub y_min: u32
+    pub x_max: u32
+    pub y_max: u32
+}
+
+pub fn ExclusionRect.from_corners(x0: f32, y0: f32, x1: f32, y1: f32, width: u32, height: u32) -> ExclusionRect {
+    let r = ImageRoi.from_corners(x0, y0, x1, y1, width, height)
+    ExclusionRect { x_min: r.x_min, y_min: r.y_min, x_max: r.x_max, y_max: r.y_max }
+}
+
+pub fn ExclusionRect.contains(r: ExclusionRect, x: u32, y: u32) -> bool {
+    x >= r.x_min && x < r.x_max && y >= r.y_min && y < r.y_max
+}
+
+@derive(Eq, std.Json)
+pub struct AnalysisMask {
+    pub roi: Option<ImageRoi>
+    pub exclusions: std.Vec<ExclusionRect>
+}
+
+pub fn AnalysisMask.default() -> AnalysisMask {
+    AnalysisMask { roi: .None, exclusions: std.Vec.new<ExclusionRect>() }
+}
+
+pub fn AnalysisMask.allows(mask: AnalysisMask, x: u32, y: u32, width: u32, height: u32) -> bool {
+    if x >= width || y >= height {
+        return false
+    }
+    match mask.roi {
+        .Some(roi) => {
+            if !roi.contains(x, y) {
+                return false
+            }
+        }
+        .None => ()
+    }
+    for i in 0..mask.exclusions.len() {
+        if mask.exclusions[i].contains(x, y) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn AnalysisMask.effective_roi(mask: AnalysisMask, width: u32, height: u32) -> ImageRoi {
+    let base = match mask.roi {
+        .Some(r) => r
+        .None => ImageRoi.full(width, height)
+    }
+    base.clamped(width, height)
+}
+
+pub fn AnalysisMask.is_empty(mask: AnalysisMask) -> bool {
+    match mask.roi {
+        .None => mask.exclusions.len() == 0u64
+        .Some(_) => false
+    }
+}

@@ -1,0 +1,11 @@
+Workspace {
+    members: [
+        "packages/bloodstone_core"
+        "packages/bloodstone_sim"
+        "packages/bloodstone_analysis"
+        "packages/bloodstone_hardware"
+        "packages/bloodstone_automation"
+        "packages/bloodstone_storage"
+        "packages/bloodstone_ui"
+    ]
+}
