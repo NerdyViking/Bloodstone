@@ -68,6 +68,45 @@ test "workspace folder scan, create, rename, and trash archive under MemFs" {
     }
 }
 
+test "PostProcessSession JSON save and load round-trip under MemFs" {
+    provide { std.sys.MemFs() } {
+        let _ = try std.sys.Fs.make_dir_all("/sessions")
+        let paths = std.Vec.new<str>()
+        paths.push("/data/frame_001.tif")
+        let exs = std.Vec.new<bloodstone_analysis.ExclusionRect>()
+        exs.push(bloodstone_analysis.ExclusionRect { x_min: 360u32, y_min: 0u32, x_max: 487u32, y_max: 195u32 })
+        let sess = PostProcessSession {
+            version: 1u32,
+            source_paths: paths,
+            crystal: bloodstone_core.Crystal.diamond(),
+            surface_hkl: bloodstone_core.Hkl.new(1i32, 1i32, 3i32),
+            detector: bloodstone_core.DetectorGeometry.pilatus_100k(12.4),
+            analysis_mask: bloodstone_analysis.AnalysisMask {
+                roi: .Some(bloodstone_analysis.ImageRoi { x_min: 35u32, y_min: 0u32, x_max: 355u32, y_max: 195u32 }),
+                exclusions: exs,
+            },
+            spot_finder_cfg: bloodstone_analysis.SpotFinderConfig.default(),
+            detected_spots: std.Vec.new<bloodstone_analysis.DetectedSpot>(),
+            fit_result: .None,
+        }
+        match PostProcessSession.save_json(sess, "/sessions/run.json") {
+            .Ok(_) => ()
+            .Err(_) => assert false
+        }
+        match PostProcessSession.load_json("/sessions/run.json") {
+            .Ok(loaded) => {
+                assert loaded.version == 1u32
+                assert loaded.source_paths.len() == 1u64
+                assert loaded.source_paths.view_of()[0u64] == "/data/frame_001.tif"
+                assert loaded.surface_hkl.h == 1i32 && loaded.surface_hkl.k == 1i32 && loaded.surface_hkl.l == 3i32
+                assert std.f64.abs(loaded.detector.distance_mm - 12.4) < 1.0e-9
+                assert loaded.analysis_mask.exclusions.len() == 1u64
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
 test "real Si(100) 5-frame scan calibration matches benchmark when BLOODSTONE_LAB_DATA_DIR present" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv } {
         let scan_dir = match std.sys.Env.var("BLOODSTONE_LAB_DATA_DIR") {

@@ -347,3 +347,121 @@ test "stress 6: back-reflection Laue detector geometry blind miscut recovery" {
         .Err(_) => assert false
     }
 }
+
+priv fn bench_next_u64(state: u64) -> u64 {
+    let x = state ^ (state << 13u64)
+    let y = x ^ (x >> 7u64)
+    y ^ (y << 17u64)
+}
+
+priv fn bench_unit_f64(state: u64) -> f64 {
+    (state % 1000000u64).to_f64() / 1000000.0
+}
+
+priv fn sort_f64_vec(mut vals: std.Vec<f64>) {
+    let n = vals.len()
+    for i in 1..n {
+        let key = vals[i]
+        let j = i
+        while j > 0u64 && vals[j - 1u64] > key {
+            vals[j] = vals[j - 1u64]
+            j = j - 1u64
+        }
+        vals[j] = key
+    }
+}
+
+test "stress 7 (opt-in BLOODSTONE_RUN_BENCH=1): N=50 randomized Monte Carlo ensemble and pull calibration" {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let enabled = match std.sys.Env.var("BLOODSTONE_RUN_BENCH") {
+            .Some(v) => v == "1" || v == "true"
+            .None => false
+        }
+        if !enabled {
+            return
+        }
+
+        let diamond = bloodstone_core.Crystal.diamond()
+        let proj_cfg = bloodstone_core.ProjectionConfig.default()
+        let true_det = bloodstone_core.DetectorGeometry {
+            pitch_rad: bloodstone_core.deg_to_rad(1.4),
+            yaw_rad: bloodstone_core.deg_to_rad(-1.1),
+            ..bloodstone_core.DetectorGeometry.pilatus_100k(12.4)
+        }
+        let az_steps: [f64] = [-10.0, 0.0, 10.0, 20.0]
+        let hkls = [
+            bloodstone_core.Hkl.new(1i32, 0i32, 0i32),
+            bloodstone_core.Hkl.new(1i32, 1i32, 0i32),
+            bloodstone_core.Hkl.new(1i32, 1i32, 1i32),
+            bloodstone_core.Hkl.new(1i32, 1i32, 3i32),
+        ]
+
+        let rng = 0x5EED_2026_1226u64
+        let n_trials = 50u64
+        let converged = 0u64
+        let errs = std.Vec.with_capacity<f64>(n_trials)
+        let rmss = std.Vec.with_capacity<f64>(n_trials)
+        let sum_pull = 0.0
+        let sum_pull2 = 0.0
+        let total_fit_ns = 0u64
+
+        for t in 0..n_trials {
+            let hkl = hkls[t % 4u64]
+            rng = bench_next_u64(rng)
+            let true_mc = 0.25 + bench_unit_f64(rng) * 11.25
+            rng = bench_next_u64(rng)
+            let true_maz = bench_unit_f64(rng) * 360.0
+            rng = bench_next_u64(rng)
+            let true_az = bench_unit_f64(rng) * 360.0
+            rng = bench_next_u64(rng)
+            let init_d_off = -2.5 + bench_unit_f64(rng) * 5.0
+
+            let true_o = bloodstone_core.SampleOrientation {
+                azimuth_rad: bloodstone_core.deg_to_rad(true_az),
+                miscut_rad: bloodstone_core.deg_to_rad(true_mc),
+                miscut_azimuth_rad: bloodstone_core.deg_to_rad(true_maz),
+                ..bloodstone_core.SampleOrientation.nominal(hkl)
+            }
+            let inputs = make_sweep_inputs(
+                diamond, true_o, true_det, proj_cfg, az_steps,
+                20000u64 + t * 1009u64, 1.0, false, 0u64, AnalysisMask.default(),
+            )
+            let init_det = bloodstone_core.DetectorGeometry { distance_mm: true_det.distance_mm + init_d_off, ..true_det }
+            let init_o = bloodstone_core.SampleOrientation.nominal(hkl)
+            let t0 = std.sys.Clock.now()
+            match fit_sweep(diamond, init_o, init_det, proj_cfg, inputs.view_of(), FitMask.sample_on_calibrated_rig(false)) {
+                .Ok(fit) => {
+                    total_fit_ns = total_fit_ns + (std.sys.Clock.now() - t0)
+                    let err = std.f64.abs(fit.miscut_deg.value - true_mc)
+                    errs.push(err)
+                    rmss.push(fit.rms_residual_px)
+                    if err < 0.05 && fit.rms_residual_px < 0.4 {
+                        converged = converged + 1u64
+                    }
+                    if fit.miscut_deg.sigma > 1.0e-9 {
+                        let z = (fit.miscut_deg.value - true_mc) / fit.miscut_deg.sigma
+                        sum_pull = sum_pull + z
+                        sum_pull2 = sum_pull2 + z * z
+                    }
+                }
+                .Err(_) => ()
+            }
+        }
+
+        sort_f64_vec(mut errs)
+        sort_f64_vec(mut rmss)
+        let med_err = 0.5 * (errs[24u64] + errs[25u64])
+        let p95_err = errs[47u64]
+        let max_err = errs[49u64]
+        let med_rms = 0.5 * (rmss[24u64] + rmss[25u64])
+        let mean_fit_ms = total_fit_ns.to_f64() / (n_trials.to_f64() * 1.0e6)
+        let mean_pull = sum_pull / n_trials.to_f64()
+        let var_pull = (sum_pull2 / n_trials.to_f64()) - mean_pull * mean_pull
+        let std_pull = if var_pull > 0.0 { std.f64.sqrt(var_pull) } else { 0.0 }
+        std.sys.Stdio.eprintln("MC50(0x5EED20261226): conv=$converged/$n_trials med_err=$med_err p95_err=$p95_err max_err=$max_err med_rms=$med_rms pull_mean=$mean_pull pull_std=$std_pull mean_fit_ms=$mean_fit_ms")
+        assert converged == n_trials
+        assert max_err < 0.01
+        assert std.f64.abs(mean_pull) < 0.35
+        assert std_pull > 0.15 && std_pull < 1.25
+    }
+}
