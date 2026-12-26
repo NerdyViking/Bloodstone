@@ -2,7 +2,7 @@
 
 **A pure-Blood (`v0.0.21`) + `blood-ui` transmission Laue X-ray diffraction metrology studio.**
 
-[![Language: Blood v0.0.21](https://img.shields.io/badge/language-Blood%20v0.0.21-b91c1c?style=flat-square)](https://github.com/anomalyco/blood) [![UI: blood-ui GPU](https://img.shields.io/badge/GPU%20UI-blood--ui%20(Vulkan%20%2F%20Metal)-dc2626?style=flat-square)](https://github.com/anomalyco/blood) [![Custom C FFI: Zero](https://img.shields.io/badge/custom%20C%20FFI-0-10b981?style=flat-square)](#architecture) [![Tests: 35 Passing](https://img.shields.io/badge/tests-35%20passing-10b981?style=flat-square)](#quick-start) [![License: MIT](https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square)](LICENSE)
+[![Language: Blood v0.0.21](https://img.shields.io/badge/language-Blood%20v0.0.21-b91c1c?style=flat-square)](https://github.com/anomalyco/blood) [![UI: blood-ui GPU](https://img.shields.io/badge/GPU%20UI-blood--ui%20(Vulkan%20%2F%20Metal)-dc2626?style=flat-square)](https://github.com/anomalyco/blood) [![Custom C FFI: Zero](https://img.shields.io/badge/custom%20C%20FFI-0-10b981?style=flat-square)](#architecture) [![Tests: 42 Passing](https://img.shields.io/badge/tests-42%20passing-10b981?style=flat-square)](#quick-start) [![License: MIT](https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square)](LICENSE)
 
 Bloodstone is a native, GPU-accelerated crystallography and beamline metrology suite written from the ground up in [Blood](https://github.com/anomalyco/blood)—with zero external math or physics dependencies and zero custom C FFI. Built for sub-0.1° single-crystal diamond (SCD) miscut and azimuth characterization on a Dectris Pilatus 100K + 5-axis Zaber goniometer, Bloodstone ships with a full physics-backed digital twin so anyone can simulate, calibrate, sweep, and analyze diffraction patterns out of the box without stepping into an X-ray lab.
 
@@ -107,18 +107,21 @@ Bloodstone/
 
 | Benchmark | Result | Details |
 | :--- | :--- | :--- |
-| Simulated Diamond `(1 0 0)` 4-pt Azimuth Sweep | **`0.420 ± 0.001°`** (`0.05 px` RMS) | Unknown detector pitch/yaw (`+1.5° / -1.2°`), 128 matched reflections |
-| Simulated Diamond `(1 1 3)` Batch Fit | **`0.350 ± 0.001°`** (`0.08 px` RMS) | High-index surface cut, 109 matched reflections |
-| Real 5-Frame Pilatus 100K `Si(100)` Calibration | **`D = 9.462 mm`**, **`1.24 px` RMS** | Pitch `+2.84°`, Yaw `+0.67°`, Lever `-35.4 mm`, 148 matches with ROI mask |
-| Vulkan GPU Studio Frame Submit (`1360×820@2x`) | **`122–144 µs` p50** | `v.image` Pilatus heatmap + unbounded `v.tris` GPU zone-conic & overlay mesh |
-| Full Workspace Test Suite | **`35 / 35` passing** | Pure Blood native tests across all 7 packages (`MemFs` + `FakeShell`) |
+| Simulated Diamond `(100)/(110)/(111)/(113)` Blind Sweeps (`0.65°`–`11.4°` miscut) | **`≤ 0.0006°`** error (`0.05–0.08 px` RMS) | Unknown `az`, unknown `D` (`+2.6 mm` off), recovered via 3D Bragg-normal Hough + multi-start LM |
+| Harsh Corruption (`2` dead cols, `30` hot px, stray-light blob, `0.25×` SNR) | **`0.00005°`** error (`0.54 px` RMS) | Diamond `(1 1 3)` at `4.35°` miscut, 102 matched spots |
+| Blind 8-DOF Under Large Unknown Detector Tilt (`+5.5°` pitch, `-6.0°` yaw) | **`0.0027°`** miscut error (`0.06 px` RMS) | Pitch/yaw recovered to `< 0.007°`, `D` off `+3.3 mm` recovered to `30 nm` |
+| DAC / Twin Outlier Contamination (`15` fake bright spots/frame) | **`0.00002°`** error (`0.13 px` RMS) | 60 injected outliers rejected cleanly by Hungarian + IRLS |
+| Real 5-Frame Pilatus 100K `Si(100)` Calibration → Diamond Transfer | **`1.24–1.43 px`** RMS, **`±0.027°`** 1σ | `Si(100)` (`148/153`, `D=9.462 mm`) → `Diamond(110)` `3.79°` (`100/109`), `Diamond(113)` `2.83°` (`105/107`), `Diamond(100)` `0.73°` (`90/123`) |
+| Independent ESRF BM32 `LaueTools` Cross-Check (83 Si reflections) | **`0.00042 keV`** mean `|ΔE|` | 83/83 `Fd-3m` absences match across `2θ = 54.5°–134.6°` |
+| Vulkan GPU Studio Frame Submit (`1360×820@2x`) | **`122–144 µs`** p50 | `v.image` Pilatus heatmap + unbounded `v.tris` GPU zone-conic & overlay mesh |
+| Full Workspace Test Suite | **`42 / 42`** passing | Pure Blood native tests across all 7 packages (`MemFs`, `FakeShell`, back-reflection, 16-bit TIFF) |
 
 ---
 
 ## Quick Start
 
 > [!NOTE]
-> **Hardware Commissioning Status:** All physics, crystallography, real 5-frame Pilatus 100K `Si(100)` HDF5 calibration, digital twin automation, and Pilatus/Zaber protocol mocks are verified (`35/35` passing tests). Live on-beamline commissioning against the physical Pilatus 100K `camserver` and 5-axis Zaber USB chain is pending first lab verification.
+> **Hardware Commissioning Status:** All physics, crystallography, real 5-frame Pilatus 100K `Si(100)` → `Diamond(100)/(110)/(113)` HDF5 calibration/transfer, adversarial stress tests, digital twin automation, and Pilatus/Zaber protocol mocks are verified (`42/42` passing tests). Live on-beamline commissioning against the physical Pilatus 100K `camserver` and 5-axis Zaber USB chain is pending first lab verification.
 
 ### Prerequisites
 

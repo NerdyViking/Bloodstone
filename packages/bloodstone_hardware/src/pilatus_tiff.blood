@@ -264,8 +264,8 @@ pub fn read_pilatus_tiff_bytes(bytes: [u8]) -> Result<TiffFrame, str> {
         return .Err("TIFF image dimensions exceed maximum supported size (64M pixels)")
     }
     let n_px = w_u * h_u
-    if bits_per_sample != 32u32 && bits_per_sample != 64u32 {
-        return .Err("unsupported TIFF BitsPerSample (expected 32 or 64)")
+    if bits_per_sample != 8u32 && bits_per_sample != 16u32 && bits_per_sample != 32u32 && bits_per_sample != 64u32 {
+        return .Err("unsupported TIFF BitsPerSample (expected 8, 16, 32, or 64)")
     }
     let bytes_per_px = (bits_per_sample / 8u32).to_u64()
     let expected_bytes = n_px * bytes_per_px
@@ -288,7 +288,24 @@ pub fn read_pilatus_tiff_bytes(bytes: [u8]) -> Result<TiffFrame, str> {
 
     let rv = raw.view_of()
     let counts = std.Vec.with_capacity<i32>(n_px)
-    if bits_per_sample == 32u32 {
+    if bits_per_sample == 8u32 {
+        for i in 0..n_px {
+            counts.push(rv[i].to_i32())
+        }
+    } else if bits_per_sample == 16u32 {
+        let signed = match sample_format {
+            .Some(sf) => sf == 2u32
+            .None => false
+        }
+        for i in 0..n_px {
+            let bits = match read_u16(rv, i * 2u64, le) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if signed && bits >= 32768u16 {
+                counts.push(bits.to_i32() - 65536i32)
+            } else {
+                counts.push(bits.to_i32())
+            }
+        }
+    } else if bits_per_sample == 32u32 {
         let signed = match sample_format {
             .Some(sf) => sf == 2u32
             .None => true

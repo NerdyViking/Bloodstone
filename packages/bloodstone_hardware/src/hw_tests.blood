@@ -121,3 +121,43 @@ test "VirtualBeamline soft limits and loaded vs empty pinholes" {
     }
     assert max_loaded > max_empty * 3i32
 }
+
+test "16-bit unsigned scientific TIFF decoding (Photonic Science / MARCCD format)" {
+    // Build a minimal valid little-endian uncompressed 2x2 16-bit TIFF in memory
+    let buf = std.Vec.new<u8>()
+    // Header: II, 42, IFD offset = 8
+    let hdr: [u8] = [73u8, 73u8, 42u8, 0u8, 8u8, 0u8, 0u8, 0u8]
+    for b in hdr { buf.push(b) }
+    // IFD: 6 entries (offset 8..82), next IFD = 0 (offset 82..86), pixels at offset 86 (8 bytes)
+    let ifd: [u8] = [
+        6u8, 0u8,
+        // 256 ImageWidth = 2
+        0u8, 1u8, 4u8, 0u8, 1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8,
+        // 257 ImageLength = 2
+        1u8, 1u8, 4u8, 0u8, 1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8,
+        // 258 BitsPerSample = 16
+        2u8, 1u8, 3u8, 0u8, 1u8, 0u8, 0u8, 0u8, 16u8, 0u8, 0u8, 0u8,
+        // 259 Compression = 1 (uncompressed)
+        3u8, 1u8, 3u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+        // 273 StripOffsets = 86
+        17u8, 1u8, 4u8, 0u8, 1u8, 0u8, 0u8, 0u8, 86u8, 0u8, 0u8, 0u8,
+        // 279 StripByteCounts = 8
+        23u8, 1u8, 4u8, 0u8, 1u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8,
+        // Next IFD = 0
+        0u8, 0u8, 0u8, 0u8,
+        // 4 uint16 pixels: 100, 1000, 40000, 65535
+        100u8, 0u8, 232u8, 3u8, 64u8, 156u8, 255u8, 255u8,
+    ]
+    for b in ifd { buf.push(b) }
+    match read_pilatus_tiff_bytes(buf.view_of()) {
+        .Ok(tf) => {
+            assert tf.frame.width == 2u32
+            assert tf.frame.height == 2u32
+            assert tf.frame.counts[0u64] == 100i32
+            assert tf.frame.counts[1u64] == 1000i32
+            assert tf.frame.counts[2u64] == 40000i32
+            assert tf.frame.counts[3u64] == 65535i32
+        }
+        .Err(_) => assert false
+    }
+}

@@ -125,6 +125,61 @@ test "real Si(100) 5-frame scan calibration matches benchmark when BLOODSTONE_LA
                 assert fit.az_lever_arm_mm.value < -20.0 && fit.az_lever_arm_mm.value > -55.0
                 assert fit.rms_residual_px < 1.5
                 assert fit.total_matches >= 100u64
+
+                // If BLOODSTONE_LAB_DATA_ROOT is also set, validate blind calibration transfer onto all 3 real Diamond scans
+                match std.sys.Env.var("BLOODSTONE_LAB_DATA_ROOT") {
+                    .Some(lab_root) => {
+                        let diamond = bloodstone_core.Crystal.diamond()
+                        let cal_det = fit.detector
+                        let cal_lever = fit.az_lever_arm_mm.value
+                        let sample_mask = bloodstone_analysis.FitMask.sample_on_calibrated_rig(false)
+                        let scan_names: [str] = [
+                            "diamond100_azScan_sample4_261218",
+                            "diamond110_azScan_sample1_261218",
+                            "diamond113_azScan_sample2_261218",
+                        ]
+                        let hkls = [
+                            bloodstone_core.Hkl.new(1i32, 0i32, 0i32),
+                            bloodstone_core.Hkl.new(1i32, 1i32, 0i32),
+                            bloodstone_core.Hkl.new(1i32, 1i32, 3i32),
+                        ]
+                        let min_matches: [u64] = [80u64, 90u64, 95u64]
+                        let max_rms: [f64] = [2.25, 1.6, 1.6]
+                        for si_idx in 0..3 {
+                            let sdir = join_path(lab_root, scan_names[si_idx])
+                            let sframes = match read_legacy_scan_dir(sdir) {
+                                .Ok(fs) => fs
+                                .Err(_) => { assert false; return }
+                            }
+                            let s_in = std.Vec.with_capacity<bloodstone_analysis.SweepFrameInput>(sframes.len())
+                            let sfv = sframes.view_of()
+                            for k in 0..sfv.len() {
+                                let slf = sfv[k]
+                                let sbc = bloodstone_analysis.estimate_beam_center_masked(slf.frame.width, slf.frame.height, slf.frame.counts.view_of(), roi)
+                                let ssp = bloodstone_analysis.find_spots_masked(slf.frame.width, slf.frame.height, slf.frame.counts.view_of(), sbc.0, sbc.1, finder_cfg, roi).0
+                                s_in.push(bloodstone_analysis.SweepFrameInput {
+                                    detected: ssp,
+                                    stage_az_rad: bloodstone_core.deg_to_rad(slf.pose.az_deg),
+                                    stage_tip_rad: 0.0,
+                                    stage_tilt_rad: 0.0,
+                                })
+                            }
+                            let s_ori = bloodstone_core.SampleOrientation {
+                                kinematics: bloodstone_core.StageKinematics.pppl_yaw_rig(cal_lever),
+                                ..bloodstone_core.SampleOrientation.nominal(hkls[si_idx])
+                            }
+                            match bloodstone_analysis.fit_sweep(diamond, s_ori, cal_det, proj_cfg, s_in.view_of(), sample_mask) {
+                                .Ok(dfit) => {
+                                    assert dfit.total_matches >= min_matches[si_idx]
+                                    assert dfit.rms_residual_px < max_rms[si_idx]
+                                    assert dfit.miscut_deg.sigma < 0.08
+                                }
+                                .Err(_) => assert false
+                            }
+                        }
+                    }
+                    .None => ()
+                }
             }
             .Err(_) => assert false
         }

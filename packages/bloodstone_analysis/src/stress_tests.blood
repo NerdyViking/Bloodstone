@@ -1,0 +1,349 @@
+namespace bloodstone_analysis
+
+priv fn make_sweep_inputs(
+    crystal: bloodstone_core.Crystal,
+    true_orient: bloodstone_core.SampleOrientation,
+    true_det: bloodstone_core.DetectorGeometry,
+    proj_cfg: bloodstone_core.ProjectionConfig,
+    az_steps_deg: [f64],
+    base_seed: u64,
+    exposure_scale: f64,
+    corrupt_detector: bool,
+    inject_outliers: u64,
+    mask: AnalysisMask,
+) -> std.Vec<SweepFrameInput> {
+    let inputs = std.Vec.with_capacity<SweepFrameInput>(az_steps_deg.len())
+    let finder_cfg = SpotFinderConfig.default()
+    for fi in 0..az_steps_deg.len() {
+        let s_az = bloodstone_core.deg_to_rad(az_steps_deg[fi])
+        let fo = bloodstone_core.SampleOrientation { stage_az_rad: s_az, ..true_orient }
+        let base_sim = bloodstone_sim.SimConfig.default()
+        let sim_cfg = bloodstone_sim.SimConfig {
+            seed: base_seed + fi * 131u64,
+            exposure_s: base_sim.exposure_s * exposure_scale,
+            ..base_sim
+        }
+        let frame = bloodstone_sim.simulate_frame(crystal, fo, true_det, proj_cfg, sim_cfg)
+        let counts = frame.counts
+        let w = frame.width.to_u64()
+        let h = frame.height.to_u64()
+
+        if corrupt_detector {
+            for y in 0..h {
+                counts[y * w + 150u64] = -1i32
+                counts[y * w + 310u64] = -1i32
+            }
+            let st = base_seed + fi * 997u64 + 17u64
+            for _ in 0..30 {
+                st = st ^ (st << 13u64)
+                st = st ^ (st >> 7u64)
+                st = st ^ (st << 17u64)
+                let hx = st % w
+                st = st ^ (st << 13u64)
+                st = st ^ (st >> 7u64)
+                st = st ^ (st << 17u64)
+                let hy = st % h
+                counts[hy * w + hx] = 50000i32
+            }
+            for y in 20..85 {
+                for x in 420..475 {
+                    counts[y * w + x] = 80000i32
+                }
+            }
+        }
+
+        let bc = estimate_beam_center_masked(frame.width, frame.height, counts.view_of(), mask)
+        let spots = find_spots_masked(frame.width, frame.height, counts.view_of(), bc.0, bc.1, finder_cfg, mask).0
+
+        if inject_outliers > 0u64 {
+            let st = base_seed + fi * 4099u64 + 73u64
+            for _ in 0..inject_outliers {
+                st = st ^ (st << 13u64)
+                st = st ^ (st >> 7u64)
+                st = st ^ (st << 17u64)
+                let ox = 25.0 + (st % 430u64).to_f64()
+                st = st ^ (st << 13u64)
+                st = st ^ (st >> 7u64)
+                st = st ^ (st << 17u64)
+                let oy = 12.0 + (st % 170u64).to_f64()
+                spots.push(DetectedSpot {
+                    x_px: ox,
+                    y_px: oy,
+                    cov_xx: 0.04,
+                    cov_xy: 0.0,
+                    cov_yy: 0.04,
+                    sigma_major_px: 1.2,
+                    sigma_minor_px: 1.1,
+                    angle_rad: 0.0,
+                    amplitude: 600.0,
+                    background: 10.0,
+                    integrated_counts: 4500.0,
+                    snr: 40.0,
+                    pixel_area: 12u64,
+                })
+            }
+        }
+
+        inputs.push(SweepFrameInput {
+            detected: spots,
+            stage_az_rad: s_az,
+            stage_tip_rad: 0.0,
+            stage_tilt_rad: 0.0,
+        })
+    }
+    inputs
+}
+
+test "stress 1: blind recovery across large miscuts 0.65 to 11.4 deg on Diamond 100, 110, 111, 113" {
+    let diamond = bloodstone_core.Crystal.diamond()
+    let proj_cfg = bloodstone_core.ProjectionConfig.default()
+    let true_det = bloodstone_core.DetectorGeometry {
+        pitch_rad: bloodstone_core.deg_to_rad(1.4),
+        yaw_rad: bloodstone_core.deg_to_rad(-1.1),
+        ..bloodstone_core.DetectorGeometry.pilatus_100k(12.4)
+    }
+    let az_steps: [f64] = [-10.0, 0.0, 10.0, 20.0]
+    let hkls = [
+        bloodstone_core.Hkl.new(1i32, 0i32, 0i32),
+        bloodstone_core.Hkl.new(1i32, 1i32, 0i32),
+        bloodstone_core.Hkl.new(1i32, 1i32, 1i32),
+        bloodstone_core.Hkl.new(1i32, 1i32, 3i32),
+        bloodstone_core.Hkl.new(1i32, 0i32, 0i32),
+    ]
+    let miscuts: [f64] = [0.65, 3.85, 6.20, 8.75, 11.40]
+    let mazs: [f64] = [42.0, 128.0, 215.0, 305.0, 77.0]
+    let azs: [f64] = [31.0, 143.0, 227.0, 64.0, 198.0]
+
+    for ci in 0..5 {
+        let hkl = hkls[ci]
+        let true_mc = miscuts[ci]
+        let true_o = bloodstone_core.SampleOrientation {
+            azimuth_rad: bloodstone_core.deg_to_rad(azs[ci]),
+            miscut_rad: bloodstone_core.deg_to_rad(true_mc),
+            miscut_azimuth_rad: bloodstone_core.deg_to_rad(mazs[ci]),
+            ..bloodstone_core.SampleOrientation.nominal(hkl)
+        }
+        let inputs = make_sweep_inputs(
+            diamond, true_o, true_det, proj_cfg, az_steps,
+            1000u64 + ci * 500u64, 1.0, false, 0u64, AnalysisMask.default(),
+        )
+        let init_det = bloodstone_core.DetectorGeometry { distance_mm: 15.0, ..true_det }
+        let init_o = bloodstone_core.SampleOrientation.nominal(hkl)
+        match fit_sweep(diamond, init_o, init_det, proj_cfg, inputs.view_of(), FitMask.sample_on_calibrated_rig(false)) {
+            .Ok(fit) => {
+                assert std.f64.abs(fit.miscut_deg.value - true_mc) < 0.05
+                assert std.f64.abs(fit.distance_mm.value - 12.4) < 0.05
+                assert fit.rms_residual_px < 0.4
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "stress 2: harsh detector corruption (dead columns, 30 hot pixels, stray-light blob, 0.25x low SNR)" {
+    let diamond = bloodstone_core.Crystal.diamond()
+    let proj_cfg = bloodstone_core.ProjectionConfig.default()
+    let hkl = bloodstone_core.Hkl.new(1i32, 1i32, 3i32)
+    let true_det = bloodstone_core.DetectorGeometry {
+        pitch_rad: bloodstone_core.deg_to_rad(-2.2),
+        yaw_rad: bloodstone_core.deg_to_rad(1.8),
+        ..bloodstone_core.DetectorGeometry.pilatus_100k(11.8)
+    }
+    let true_o = bloodstone_core.SampleOrientation {
+        azimuth_rad: bloodstone_core.deg_to_rad(112.0),
+        miscut_rad: bloodstone_core.deg_to_rad(4.35),
+        miscut_azimuth_rad: bloodstone_core.deg_to_rad(245.0),
+        ..bloodstone_core.SampleOrientation.nominal(hkl)
+    }
+    let exs = std.Vec.new<ExclusionRect>()
+    exs.push(ExclusionRect { x_min: 410u32, y_min: 10u32, x_max: 485u32, y_max: 95u32 })
+    let mask = AnalysisMask { roi: .None, exclusions: exs }
+    let az_steps: [f64] = [-15.0, -5.0, 5.0, 15.0]
+    let inputs = make_sweep_inputs(
+        diamond, true_o, true_det, proj_cfg, az_steps,
+        7777u64, 0.25, true, 0u64, mask,
+    )
+    let init_det = bloodstone_core.DetectorGeometry { distance_mm: 14.0, ..true_det }
+    let init_o = bloodstone_core.SampleOrientation.nominal(hkl)
+    match fit_sweep(diamond, init_o, init_det, proj_cfg, inputs.view_of(), FitMask.sample_on_calibrated_rig(false)) {
+        .Ok(fit) => {
+            assert std.f64.abs(fit.miscut_deg.value - 4.35) < 0.05
+            assert fit.rms_residual_px < 0.65
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "stress 3: blind 8-DOF recovery under large unknown detector tilt (+5.5 deg pitch, -6.0 deg yaw)" {
+    let diamond = bloodstone_core.Crystal.diamond()
+    let proj_cfg = bloodstone_core.ProjectionConfig.default()
+    let hkl = bloodstone_core.Hkl.new(1i32, 0i32, 0i32)
+    let true_det = bloodstone_core.DetectorGeometry {
+        pitch_rad: bloodstone_core.deg_to_rad(5.5),
+        yaw_rad: bloodstone_core.deg_to_rad(-6.0),
+        beam_center_x_px: 238.5,
+        beam_center_y_px: 101.2,
+        ..bloodstone_core.DetectorGeometry.pilatus_100k(11.2)
+    }
+    let true_o = bloodstone_core.SampleOrientation {
+        azimuth_rad: bloodstone_core.deg_to_rad(53.0),
+        miscut_rad: bloodstone_core.deg_to_rad(2.40),
+        miscut_azimuth_rad: bloodstone_core.deg_to_rad(160.0),
+        ..bloodstone_core.SampleOrientation.nominal(hkl)
+    }
+    let az_steps: [f64] = [-20.0, -7.0, 7.0, 20.0]
+    let inputs = make_sweep_inputs(
+        diamond, true_o, true_det, proj_cfg, az_steps,
+        9191u64, 1.0, false, 0u64, AnalysisMask.default(),
+    )
+    let init_det = bloodstone_core.DetectorGeometry {
+        beam_center_x_px: 241.5,
+        beam_center_y_px: 98.0,
+        ..bloodstone_core.DetectorGeometry.pilatus_100k(14.5)
+    }
+    let init_o = bloodstone_core.SampleOrientation.nominal(hkl)
+    match fit_sweep(diamond, init_o, init_det, proj_cfg, inputs.view_of(), FitMask.global_sweep_full()) {
+        .Ok(fit) => {
+            assert std.f64.abs(fit.miscut_deg.value - 2.40) < 0.05
+            assert std.f64.abs(fit.pitch_deg.value - 5.5) < 0.1
+            assert std.f64.abs(fit.yaw_deg.value - (-6.0)) < 0.1
+            assert fit.rms_residual_px < 0.4
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "stress 4: non-cubic Sapphire R-3c (001) and high-index Diamond (211) blind sweep recovery" {
+    let proj_cfg = bloodstone_core.ProjectionConfig.default()
+    let true_det = bloodstone_core.DetectorGeometry {
+        pitch_rad: bloodstone_core.deg_to_rad(1.0),
+        yaw_rad: bloodstone_core.deg_to_rad(-1.5),
+        ..bloodstone_core.DetectorGeometry.pilatus_100k(12.8)
+    }
+    let az_steps: [f64] = [-12.0, 0.0, 12.0, 24.0]
+
+    let sap = bloodstone_core.Crystal.sapphire()
+    let h_sap = bloodstone_core.Hkl.new(0i32, 0i32, 1i32)
+    let o_sap = bloodstone_core.SampleOrientation {
+        azimuth_rad: bloodstone_core.deg_to_rad(41.0),
+        miscut_rad: bloodstone_core.deg_to_rad(3.10),
+        miscut_azimuth_rad: bloodstone_core.deg_to_rad(190.0),
+        ..bloodstone_core.SampleOrientation.nominal(h_sap)
+    }
+    let in_sap = make_sweep_inputs(sap, o_sap, true_det, proj_cfg, az_steps, 4101u64, 1.0, false, 0u64, AnalysisMask.default())
+    match fit_sweep(sap, bloodstone_core.SampleOrientation.nominal(h_sap), true_det, proj_cfg, in_sap.view_of(), FitMask.single_shot_calibrated()) {
+        .Ok(fit) => {
+            assert std.f64.abs(fit.miscut_deg.value - 3.10) < 0.05
+            assert fit.rms_residual_px < 1.0
+        }
+        .Err(_) => assert false
+    }
+
+    let dia = bloodstone_core.Crystal.diamond()
+    let h_211 = bloodstone_core.Hkl.new(2i32, 1i32, 1i32)
+    let o_211 = bloodstone_core.SampleOrientation {
+        azimuth_rad: bloodstone_core.deg_to_rad(83.0),
+        miscut_rad: bloodstone_core.deg_to_rad(5.25),
+        miscut_azimuth_rad: bloodstone_core.deg_to_rad(310.0),
+        ..bloodstone_core.SampleOrientation.nominal(h_211)
+    }
+    let in_211 = make_sweep_inputs(dia, o_211, true_det, proj_cfg, az_steps, 4202u64, 1.0, false, 0u64, AnalysisMask.default())
+    match fit_sweep(dia, bloodstone_core.SampleOrientation.nominal(h_211), true_det, proj_cfg, in_211.view_of(), FitMask.single_shot_calibrated()) {
+        .Ok(fit) => {
+            assert std.f64.abs(fit.miscut_deg.value - 5.25) < 0.05
+            assert fit.rms_residual_px < 0.5
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "stress 5: DAC / twin-crystal outlier contamination (15 fake bright peaks per frame)" {
+    let diamond = bloodstone_core.Crystal.diamond()
+    let proj_cfg = bloodstone_core.ProjectionConfig.default()
+    let hkl = bloodstone_core.Hkl.new(1i32, 1i32, 1i32)
+    let true_det = bloodstone_core.DetectorGeometry {
+        pitch_rad: bloodstone_core.deg_to_rad(1.2),
+        yaw_rad: bloodstone_core.deg_to_rad(-0.9),
+        ..bloodstone_core.DetectorGeometry.pilatus_100k(12.2)
+    }
+    let true_o = bloodstone_core.SampleOrientation {
+        azimuth_rad: bloodstone_core.deg_to_rad(17.0),
+        miscut_rad: bloodstone_core.deg_to_rad(3.40),
+        miscut_azimuth_rad: bloodstone_core.deg_to_rad(55.0),
+        ..bloodstone_core.SampleOrientation.nominal(hkl)
+    }
+    let az_steps: [f64] = [-15.0, -5.0, 5.0, 15.0]
+    let inputs = make_sweep_inputs(
+        diamond, true_o, true_det, proj_cfg, az_steps,
+        5555u64, 1.0, false, 15u64, AnalysisMask.default(),
+    )
+    let init_o = bloodstone_core.SampleOrientation.nominal(hkl)
+    match fit_sweep(diamond, init_o, true_det, proj_cfg, inputs.view_of(), FitMask.single_shot_calibrated()) {
+        .Ok(fit) => {
+            assert std.f64.abs(fit.miscut_deg.value - 3.40) < 0.05
+            assert fit.rms_residual_px < 0.5
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "stress 6: back-reflection Laue detector geometry blind miscut recovery" {
+    let si = bloodstone_core.Crystal.silicon()
+    let proj_cfg = bloodstone_core.ProjectionConfig {
+        n_max: 8i32,
+        min_energy_kev: 5.0,
+        max_energy_kev: 35.0,
+        min_f2: 1.0e-6,
+    }
+    let hkl = bloodstone_core.Hkl.new(1i32, 0i32, 0i32)
+    let true_det = bloodstone_core.DetectorGeometry {
+        mode: .BackReflection,
+        distance_mm: 35.0,
+        pitch_rad: bloodstone_core.deg_to_rad(0.8),
+        yaw_rad: bloodstone_core.deg_to_rad(-0.6),
+        roll_rad: 0.0,
+        width_px: 1024u32,
+        height_px: 1024u32,
+        pixel_size_mm: 0.1,
+        beam_center_x_px: 512.0,
+        beam_center_y_px: 512.0,
+    }
+    let true_o = bloodstone_core.SampleOrientation {
+        azimuth_rad: bloodstone_core.deg_to_rad(28.0),
+        miscut_rad: bloodstone_core.deg_to_rad(4.60),
+        miscut_azimuth_rad: bloodstone_core.deg_to_rad(140.0),
+        ..bloodstone_core.SampleOrientation.nominal(hkl)
+    }
+    let proj = bloodstone_core.project_laue_pattern(si, true_o, true_det, proj_cfg)
+    let dets = std.Vec.with_capacity<DetectedSpot>(proj.len())
+    for i in 0..proj.len() {
+        let p = proj[i]
+        if p.on_detector && p.rel_intensity >= 0.03 {
+            dets.push(DetectedSpot {
+                x_px: p.x_px,
+                y_px: p.y_px,
+                cov_xx: 0.02,
+                cov_xy: 0.0,
+                cov_yy: 0.02,
+                sigma_major_px: 1.2,
+                sigma_minor_px: 1.2,
+                angle_rad: 0.0,
+                amplitude: p.rel_intensity * 1000.0,
+                background: 5.0,
+                integrated_counts: p.rel_intensity * 5000.0,
+                snr: 50.0,
+                pixel_area: 12u64,
+            })
+        }
+    }
+    assert dets.len() >= 20u64
+    let frames = [SweepFrameInput { detected: dets, stage_az_rad: 0.0, stage_tip_rad: 0.0, stage_tilt_rad: 0.0 }]
+    let init_o = bloodstone_core.SampleOrientation.nominal(hkl)
+    match fit_sweep(si, init_o, true_det, proj_cfg, frames, FitMask.single_shot_calibrated()) {
+        .Ok(fit) => {
+            assert std.f64.abs(fit.miscut_deg.value - 4.60) < 0.02
+            assert fit.rms_residual_px < 0.05
+        }
+        .Err(_) => assert false
+    }
+}
