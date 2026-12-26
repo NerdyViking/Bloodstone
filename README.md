@@ -135,8 +135,8 @@ Bloodstone/
 # 1. Resolve dependencies, load & type-check all 7 packages
 blood pkg lock && blood load . && blood check
 
-# 2. Run the full 35-test suite (Omarchy / Linux; omit BLOOD_CC on macOS)
-BLOOD_CC="$PWD/scripts/wgpu-cc" blood test
+# 2. Run the full 42-test suite (Omarchy / Linux; omit BLOOD_CC on macOS)
+BLOOD_CC="$PWD/scripts/wgpu-cc" blood test --release
 
 # 3. Build and launch the native GPU desktop studio
 mkdir -p build
@@ -176,7 +176,7 @@ Install and verify Bloodstone from https://github.com/NerdyViking/Bloodstone:
      `mkdir -p build && blood build bloodstone_ui.main -o build/bloodstone`
      `./build/bloodstone --demo-view sweep --headless-render build/smoke.png --frames 4`
 
-5. Report the test count (`35/35` expected), GPU submit timing from the smoke render, and binary path `build/bloodstone`.
+5. Report the test count (`42/42` expected: 41 hermetic + 1 env-gated), GPU submit timing from the smoke render, and binary path `build/bloodstone`.
 ```
 
 ### Headless Demo Views & Optional Lab Data

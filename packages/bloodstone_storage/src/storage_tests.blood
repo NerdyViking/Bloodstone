@@ -80,7 +80,7 @@ test "real Si(100) 5-frame scan calibration matches benchmark when BLOODSTONE_LA
         }
         let frames = match read_legacy_scan_dir(scan_dir) {
             .Ok(fs) => fs
-            .Err(_) => return
+            .Err(_) => { assert false; return }
         }
         assert frames.len() == 5u64
 
@@ -132,7 +132,7 @@ test "real Si(100) 5-frame scan calibration matches benchmark when BLOODSTONE_LA
                         let diamond = bloodstone_core.Crystal.diamond()
                         let cal_det = fit.detector
                         let cal_lever = fit.az_lever_arm_mm.value
-                        let sample_mask = bloodstone_analysis.FitMask.sample_on_calibrated_rig(false)
+                        let sample_mask = bloodstone_analysis.FitMask.sample_on_calibrated_rig(true)
                         let scan_names: [str] = [
                             "diamond100_azScan_sample4_261218",
                             "diamond110_azScan_sample1_261218",
@@ -143,8 +143,8 @@ test "real Si(100) 5-frame scan calibration matches benchmark when BLOODSTONE_LA
                             bloodstone_core.Hkl.new(1i32, 1i32, 0i32),
                             bloodstone_core.Hkl.new(1i32, 1i32, 3i32),
                         ]
-                        let min_matches: [u64] = [80u64, 90u64, 95u64]
-                        let max_rms: [f64] = [2.25, 1.6, 1.6]
+                        let min_matches: [u64] = [110u64, 95u64, 100u64]
+                        let max_rms: [f64] = [1.7, 1.5, 1.5]
                         for si_idx in 0..3 {
                             let sdir = join_path(lab_root, scan_names[si_idx])
                             let sframes = match read_legacy_scan_dir(sdir) {

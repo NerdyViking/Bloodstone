@@ -5,6 +5,5 @@ Package {
         Dep { name: "bloodstone_core", source: .Workspace }
         Dep { name: "bloodstone_analysis", source: .Workspace }
         Dep { name: "bloodstone_hardware", source: .Workspace }
-        Dep { name: "csv", source: .Blood }
     ]
 }
